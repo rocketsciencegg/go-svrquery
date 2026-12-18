@@ -3,6 +3,14 @@ package sqp
 import (
 	"encoding/json"
 	"strconv"
+
+	"github.com/multiplay/go-svrquery/lib/svrquery/protocol"
+)
+
+var (
+	_ protocol.Responser   = (*QueryResponse)(nil)
+	_ protocol.Mapper      = (*QueryResponse)(nil)
+	_ protocol.ServerNamer = (*QueryResponse)(nil)
 )
 
 // ServerInfoChunk is the response chunk for server info data
@@ -115,9 +123,22 @@ func (q *QueryResponse) NumClients() int64 {
 	return int64(q.ServerInfo.CurrentPlayers)
 }
 
-// Map implements protocol.Mapper.
+// Map implements [protocol.Mapper].
 func (q *QueryResponse) Map() string {
+	if q.ServerInfo == nil {
+		// No server info chunk, use ""
+		return ""
+	}
 	return q.ServerInfo.Map
+}
+
+// ServerName implements [protocol.ServerNamer].
+func (q *QueryResponse) ServerName() string {
+	if q.ServerInfo == nil {
+		// No server info chunk, use ""
+		return ""
+	}
+	return q.ServerInfo.ServerName
 }
 
 type infoHeader struct {

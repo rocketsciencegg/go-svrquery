@@ -5,7 +5,7 @@ go-svrquery is a [Go](http://golang.org/) client for talking to game servers usi
 Features
 --------
 * Support for various game server query protocol's including:
-** SQP, TF2E
+** A2S, SQP, TF2E
 
 Installation
 ------------

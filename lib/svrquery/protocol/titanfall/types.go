@@ -5,6 +5,13 @@ import (
 	"fmt"
 
 	"github.com/multiplay/go-svrquery/lib/svrquery/common"
+	"github.com/multiplay/go-svrquery/lib/svrquery/protocol"
+)
+
+var (
+	_ protocol.Responser  = (*Info)(nil)
+	_ protocol.Mapper     = (*Info)(nil)
+	_ protocol.BotCounter = (*Info)(nil)
 )
 
 // Info represents a full query response.
@@ -35,17 +42,18 @@ type Info struct {
 	Clients []Client
 }
 
-// NumClients implements protocol.Responser.
+// NumClients implements [protocol.Responser].
 func (i Info) NumClients() int64 {
 	return int64(i.BasicInfo.NumClients)
 }
 
-// NumBotClients implements protocol.Responser.
+// NumBotClients implements [protocol.BotCounter].
+// Versions prior to v9 do not carry bot counts on the wire and return 0.
 func (i Info) NumBotClients() int64 {
 	return int64(i.BasicInfo.NumBotClients)
 }
 
-// MaxClients implements protocol.Responser.
+// MaxClients implements [protocol.Responser].
 func (i Info) MaxClients() int64 {
 	return int64(i.BasicInfo.MaxClients)
 }
@@ -55,7 +63,7 @@ func (i Info) TotalClientsConnectedEver() int64 {
 	return int64(i.BasicInfo.TotalClientsConnectedEver)
 }
 
-// Map implements protocol.Mapper.
+// Map implements [protocol.Mapper].
 func (i Info) Map() string {
 	return i.BasicInfo.Map
 }
