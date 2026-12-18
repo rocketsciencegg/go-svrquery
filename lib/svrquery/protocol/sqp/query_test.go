@@ -369,6 +369,47 @@ func testQueryInfoSinglePacket(t *testing.T, challengeID uint32, c *queryer) {
 	require.Equal(t, "1", qr.ServerInfo.BuildID)
 	require.Equal(t, "map", qr.ServerInfo.Map)
 	require.Equal(t, uint16(1025), qr.ServerInfo.Port)
+
+	namer, ok := r.(protocol.ServerNamer)
+	require.True(t, ok)
+	require.Equal(t, "my server", namer.ServerName())
+
+	_, ok = r.(protocol.BotCounter)
+	require.False(t, ok)
+}
+
+func TestResponseCapabilities(t *testing.T) {
+	t.Run("with_server_info", func(t *testing.T) {
+		var resp protocol.Responser = &QueryResponse{
+			ServerInfo: &ServerInfoChunk{
+				ServerName: "my server",
+				Map:        "map",
+			},
+		}
+
+		mapper, ok := resp.(protocol.Mapper)
+		require.True(t, ok)
+		require.Equal(t, "map", mapper.Map())
+
+		namer, ok := resp.(protocol.ServerNamer)
+		require.True(t, ok)
+		require.Equal(t, "my server", namer.ServerName())
+
+		_, ok = resp.(protocol.BotCounter)
+		require.False(t, ok)
+	})
+
+	t.Run("without_server_info", func(t *testing.T) {
+		var resp protocol.Responser = &QueryResponse{}
+
+		mapper, ok := resp.(protocol.Mapper)
+		require.True(t, ok)
+		require.Empty(t, mapper.Map())
+
+		namer, ok := resp.(protocol.ServerNamer)
+		require.True(t, ok)
+		require.Empty(t, namer.ServerName())
+	})
 }
 
 func testQueryServerInfoSinglePacketMalformed(t *testing.T, challengeID uint32, c *queryer) {

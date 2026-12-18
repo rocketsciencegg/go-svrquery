@@ -11,6 +11,7 @@ import (
 
 	"github.com/multiplay/go-svrquery/lib/svrquery/clienttest"
 	"github.com/multiplay/go-svrquery/lib/svrquery/common"
+	"github.com/multiplay/go-svrquery/lib/svrquery/protocol"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -245,6 +246,13 @@ func TestQuery(t *testing.T) {
 			require.NoError(t, err)
 			require.IsType(t, &Info{}, i)
 			require.Equal(t, &tc.expected, i)
+
+			bots, ok := i.(protocol.BotCounter)
+			require.True(t, ok)
+			require.Equal(t, int64(tc.expected.BasicInfo.NumBotClients), bots.NumBotClients())
+
+			_, ok = i.(protocol.ServerNamer)
+			require.False(t, ok)
 			mc.AssertExpectations(t)
 		})
 	}
