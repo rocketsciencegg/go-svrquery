@@ -147,6 +147,13 @@ func TestNewClient(t *testing.T) {
 		require.NoError(t, c.Close())
 	})
 
+	t.Run("a2s-velan", func(t *testing.T) {
+		c, err := NewClient("a2s-velan", addr, WithKey("test"), WithTimeout(time.Second))
+		require.NoError(t, err)
+		require.NotNil(t, c)
+		require.NoError(t, c.Close())
+	})
+
 	t.Run("tf2e", func(t *testing.T) {
 		c, err := NewClient("tf2e", addr, WithKey("test"), WithTimeout(time.Second))
 		require.NoError(t, err)

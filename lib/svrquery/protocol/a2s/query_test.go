@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,8 +56,7 @@ func startMockUDPServer(t *testing.T, handler func(conn *net.UDPConn, addr *net.
 			if err != nil {
 				return
 			}
-			req := bytes.Clone(buf[:n])
-			if err := handler(conn, addr, req); err != nil {
+			if err := handler(conn, addr, buf[:n]); err != nil {
 				mu.Lock()
 				if handlerErr == nil {
 					handlerErr = err
@@ -237,7 +237,7 @@ func TestLoopbackGoldSrcInfo(t *testing.T) {
 func TestLoopbackChallengeRetry(t *testing.T) {
 	challenge := []byte{0x12, 0x34, 0x56, 0x78}
 	initialReq := append([]byte{0xFF, 0xFF, 0xFF, 0xFF, wireRequestInfo}, "Source Engine Query\x00"...)
-	challengedReq := append(bytes.Clone(initialReq), challenge...)
+	challengedReq := slices.Concat(initialReq, challenge)
 	expected := &a2s.Info{
 		ResponseType: a2s.ResponseTypeSource,
 		Protocol:     17,
@@ -394,6 +394,19 @@ func TestLoopbackStandaloneRulesReverseOrderSplit(t *testing.T) {
 	chunkSize := len(full) / fragCount
 
 	addr := startMockUDPServer(t, func(conn *net.UDPConn, remote *net.UDPAddr, _ []byte) error {
+		// Prepend fragment 0 of a stale 2-fragment stream so one active stream has
+		// totalFrags=2 while the 40-fragment response is still unclassified.
+		var staleFrag0 []byte
+		staleFrag0 = binary.LittleEndian.AppendUint32(staleFrag0, 0xFFFFFFFE)
+		staleFrag0 = binary.LittleEndian.AppendUint32(staleFrag0, 99999)
+		staleFrag0 = append(staleFrag0, 2, 0)
+		staleFrag0 = binary.LittleEndian.AppendUint16(staleFrag0, 1248)
+		staleFrag0 = binary.LittleEndian.AppendUint32(staleFrag0, 0xFFFFFFFF)
+		staleFrag0 = append(staleFrag0, wireResponseRules, 0, 0)
+		if _, err := conn.WriteToUDP(staleFrag0, remote); err != nil {
+			return err
+		}
+
 		for idx := fragCount - 1; idx >= 0; idx-- {
 			start := idx * chunkSize
 			end := start + chunkSize
@@ -672,4 +685,119 @@ func TestLoopbackContextCancelClosesClient(t *testing.T) {
 	}
 	require.NoError(t, <-closeErrCh)
 	wg.Wait()
+}
+
+func TestLoopbackVelanFrameRate(t *testing.T) {
+	queryMap := func(t *testing.T, proto, mapValue string) (protocol.Responser, *a2s.Info) {
+		t.Helper()
+		pkt := makeSourceInfoPacket(&a2s.Info{
+			ResponseType: a2s.ResponseTypeSource,
+			Protocol:     17,
+			Name:         "Velan Server",
+			MapName:      mapValue,
+			Folder:       "velan",
+			Game:         "Knockout City",
+			AppID:        0,
+			Players:      6,
+			MaxPlayers:   8,
+			ServerType:   'd',
+			Environment:  'l',
+			VAC:          true,
+			Version:      "1.0.0",
+		})
+		addr := startMockUDPServer(t, func(conn *net.UDPConn, remote *net.UDPAddr, _ []byte) error {
+			_, err := conn.WriteToUDP(pkt, remote)
+			return err
+		})
+
+		c, err := svrquery.NewClient(proto, addr, svrquery.WithTimeout(time.Second))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		resp, err := c.Query()
+		require.NoError(t, err)
+		info, ok := resp.(*a2s.Info)
+		require.True(t, ok)
+		return resp, info
+	}
+
+	t.Run("default_a2s_numeric_map_does_not_imply_fps", func(t *testing.T) {
+		resp, info := queryMap(t, "a2s", "60.0")
+		require.Equal(t, "60.0", info.Map())
+		require.Nil(t, info.Performance)
+
+		fr, ok := resp.(protocol.FrameRater)
+		require.True(t, ok)
+		fps, hasFPS := fr.FrameRate()
+		require.False(t, hasFPS)
+		require.Zero(t, fps)
+	})
+
+	t.Run("velan_fractional_fps", func(t *testing.T) {
+		resp, info := queryMap(t, "a2s-velan", "59.94")
+		require.Equal(t, "59.94", info.Map())
+		require.NotNil(t, info.Performance)
+		require.NoError(t, info.Performance.FrameRateErr)
+
+		fr, ok := resp.(protocol.FrameRater)
+		require.True(t, ok)
+		fps, hasFPS := fr.FrameRate()
+		require.True(t, hasFPS)
+		require.InDelta(t, float32(59.94), fps, 1e-4)
+	})
+
+	t.Run("velan_zero_fps_distinguished_from_missing", func(t *testing.T) {
+		resp, info := queryMap(t, "a2s-velan", "0")
+		require.Equal(t, "0", info.Map())
+		require.NotNil(t, info.Performance)
+		require.NoError(t, info.Performance.FrameRateErr)
+
+		fr, ok := resp.(protocol.FrameRater)
+		require.True(t, ok)
+		fps, hasFPS := fr.FrameRate()
+		require.True(t, hasFPS)
+		require.Equal(t, float32(0), fps)
+	})
+
+	checkInvalid := func(t *testing.T, mapValue string) {
+		t.Helper()
+		resp, info := queryMap(t, "a2s-velan", mapValue)
+		require.Equal(t, mapValue, info.Map())
+		require.NotNil(t, info.Performance)
+		require.Error(t, info.Performance.FrameRateErr)
+
+		fr, ok := resp.(protocol.FrameRater)
+		require.True(t, ok)
+		fps, hasFPS := fr.FrameRate()
+		require.False(t, hasFPS)
+		require.Zero(t, fps)
+	}
+
+	t.Run("velan_invalid_map", func(t *testing.T) {
+		checkInvalid(t, "de_dust2")
+	})
+
+	t.Run("velan_empty_map", func(t *testing.T) {
+		checkInvalid(t, "")
+	})
+
+	t.Run("velan_overflow_fps", func(t *testing.T) {
+		checkInvalid(t, "1e40")
+	})
+
+	t.Run("velan_nan_fps", func(t *testing.T) {
+		checkInvalid(t, "NaN")
+	})
+
+	t.Run("velan_pos_inf_fps", func(t *testing.T) {
+		checkInvalid(t, "Inf")
+	})
+
+	t.Run("velan_neg_inf_fps", func(t *testing.T) {
+		checkInvalid(t, "-Inf")
+	})
+
+	t.Run("velan_negative_fps", func(t *testing.T) {
+		checkInvalid(t, "-1")
+	})
 }

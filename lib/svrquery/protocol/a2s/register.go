@@ -5,5 +5,6 @@ import (
 )
 
 func init() {
-	protocol.MustRegister("a2s", newQueryer)
+	protocol.MustRegister("a2s", newQueryer(nil))
+	protocol.MustRegister("a2s-velan", newQueryer(&velanVariant))
 }

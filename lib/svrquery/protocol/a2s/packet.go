@@ -8,8 +8,6 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
-	"strconv"
-	"strings"
 )
 
 type serverKind uint8
@@ -18,6 +16,7 @@ const (
 	serverKindUnknown serverKind = iota
 	serverKindGoldSrc
 	serverKindSource
+	serverKindSourceLegacy
 )
 
 // packetReader reads little-endian primitives and NUL-terminated strings from a byte slice.
@@ -103,393 +102,104 @@ func (r *packetReader) readString() (string, error) {
 	return s, nil
 }
 
-// ParseInfo parses an A2S_INFO response payload (starting at the response type byte,
-// after the 4-byte 0xFFFFFFFF framing header).
-func ParseInfo(payload []byte) (*Info, error) {
-	r := newPacketReader(payload)
-	respType, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read response type: %w", err)
-	}
-
-	switch ResponseType(respType) {
-	case ResponseTypeSource:
-		return parseSourceInfo(r)
-	case ResponseTypeGoldSrc:
-		return parseGoldSrcInfo(r)
-	default:
-		return nil, fmt.Errorf("%w: expected 0x%02x or 0x%02x, got 0x%02x",
-			errUnexpectedResponse, ResponseTypeSource, ResponseTypeGoldSrc, respType,
-		)
-	}
+// splitStream tracks reassembly state for a single split-packet ID.
+type splitStream struct {
+	id           uint32
+	kind         serverKind
+	pending      [][]byte
+	pendingBytes int
+	fragments    [][]byte
+	totalFrags   int
+	received     int
+	reads        int
+	totalLen     int
+	compressed   bool
 }
 
-// parseSourceInfo parses the body of a Source Engine (0x49) A2S_INFO response.
-func parseSourceInfo(r *packetReader) (*Info, error) {
-	info := &Info{
-		ResponseType: ResponseTypeSource,
+// add decodes and stores raw into the stream, returning true once all fragments are present.
+func (s *splitStream) add(raw []byte) (bool, error) {
+	if s.kind == serverKindUnknown {
+		s.kind = detectSplitKind(raw, s.id)
+		if s.kind == serverKindUnknown {
+			if len(s.pending) >= maxSplitPackets {
+				return false, fmt.Errorf("%w: too many unclassified fragments", errSplitPacket)
+			}
+			if s.pendingBytes+len(raw) > maxDecompressedSize {
+				return false, fmt.Errorf("%w: unclassified split payload exceeds limit %d",
+					errSplitPacket, maxDecompressedSize)
+			}
+			s.pending = append(s.pending, bytes.Clone(raw))
+			s.pendingBytes += len(raw)
+			return false, nil
+		}
+		for _, p := range s.pending {
+			if err := s.addDecoded(p, true); err != nil {
+				return false, err
+			}
+		}
+		s.pending = nil
+		s.pendingBytes = 0
 	}
 
-	var err error
-	if info.Protocol, err = r.readByte(); err != nil {
-		return nil, fmt.Errorf("read protocol: %w", err)
+	if err := s.addDecoded(raw, false); err != nil {
+		return false, err
 	}
+	return s.fragments != nil && s.received == s.totalFrags, nil
+}
 
-	if info.Name, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read server name: %w", err)
-	}
-
-	if info.MapName, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read map name: %w", err)
-	}
-
-	if info.Folder, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read folder: %w", err)
-	}
-
-	if info.Game, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read game: %w", err)
-	}
-
-	if info.AppID, err = r.readUint16(); err != nil {
-		return nil, fmt.Errorf("read app id: %w", err)
-	}
-
-	players, err := r.readByte()
+// addDecoded parses a single fragment using the stream's resolved serverKind and records its payload.
+// When owned is false, the fragment payload is cloned before retaining it because raw aliases the reused read buffer.
+func (s *splitStream) addDecoded(raw []byte, owned bool) error {
+	frag, err := parseSplitFragment(raw, s.kind)
 	if err != nil {
-		return nil, fmt.Errorf("read players: %w", err)
+		return err
+	}
+	if s.fragments == nil {
+		s.totalFrags = frag.total
+		s.compressed = frag.compressed
+		s.fragments = make([][]byte, s.totalFrags)
+	} else if frag.total != s.totalFrags {
+		return fmt.Errorf("%w: mismatched fragment count %d (expected %d)",
+			errSplitPacket, frag.total, s.totalFrags)
+	}
+	if s.fragments[frag.index] == nil {
+		if s.totalLen+len(frag.payload) > maxDecompressedSize {
+			return fmt.Errorf("%w: split payload exceeds limit %d", errSplitPacket, maxDecompressedSize)
+		}
+		payload := frag.payload
+		if !owned {
+			payload = bytes.Clone(payload)
+		}
+		s.fragments[frag.index] = payload
+		s.received++
+		s.totalLen += len(payload)
+	}
+	return nil
+}
+
+// assemble concatenates all received fragments, decompresses bzip2 payloads when
+// flagged, verifies the inner 0xFFFFFFFF header, and returns the payload.
+func (s *splitStream) assemble() ([]byte, error) {
+	combined := make([]byte, 0, s.totalLen)
+	for _, f := range s.fragments {
+		combined = append(combined, f...)
 	}
 
-	info.Players = int64(players)
-
-	maxPlayers, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read max players: %w", err)
-	}
-
-	info.MaxPlayers = int64(maxPlayers)
-
-	if info.Bots, err = r.readByte(); err != nil {
-		return nil, fmt.Errorf("read bots: %w", err)
-	}
-
-	srvType, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read server type: %w", err)
-	}
-
-	info.ServerType = ServerType(srvType)
-
-	env, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read environment: %w", err)
-	}
-
-	info.Environment = Environment(env)
-
-	vis, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read visibility: %w", err)
-	}
-
-	info.Visibility = vis != 0
-
-	vac, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read vac: %w", err)
-	}
-
-	info.VAC = vac != 0
-
-	if info.Version, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read version: %w", err)
-	}
-
-	// Extra Data Flag (EDF) is optional.
-	if r.remaining() >= 1 {
-		if err := parseEDF(r, info); err != nil {
+	if s.compressed {
+		var err error
+		combined, err = decompressSplitPayload(combined)
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	return info, nil
-}
-
-// parseEDF parses optional Extra Data Flag (EDF) fields into info.
-func parseEDF(r *packetReader, info *Info) error {
-	rawEDF, err := r.readByte()
-	if err != nil {
-		return fmt.Errorf("read edf: %w", err)
+	if len(combined) < 4 {
+		return nil, fmt.Errorf("reassembled packet: %w", errPacketTooShort)
 	}
-	edf := EDF(rawEDF)
-	info.EDF = edf
-
-	// Wire order per Valve spec & qstat: Port (0x80), SteamID (0x10), SourceTV (0x40), Keywords (0x20), GameID (0x01).
-	if edf&EDFPort != 0 {
-		if info.Port, err = r.readUint16(); err != nil {
-			return fmt.Errorf("read edf port: %w", err)
-		}
+	if hdr := binary.LittleEndian.Uint32(combined[:4]); hdr != headerSingleUint32 {
+		return nil, fmt.Errorf("%w: reassembled header 0x%08x", errInvalidHeader, hdr)
 	}
-
-	if edf&EDFSteamID != 0 {
-		if info.SteamID, err = r.readUint64(); err != nil {
-			return fmt.Errorf("read edf steam id: %w", err)
-		}
-	}
-
-	if edf&EDFSourceTV != 0 {
-		if info.SourceTVPort, err = r.readUint16(); err != nil {
-			return fmt.Errorf("read edf sourcetv port: %w", err)
-		}
-		if info.SourceTVName, err = r.readString(); err != nil {
-			return fmt.Errorf("read edf sourcetv name: %w", err)
-		}
-	}
-
-	if edf&EDFKeywords != 0 {
-		if info.Keywords, err = r.readString(); err != nil {
-			return fmt.Errorf("read edf keywords: %w", err)
-		}
-		applyRustKeywordOverrides(info)
-	}
-
-	if edf&EDFGameID != 0 {
-		if info.GameID, err = r.readUint64(); err != nil {
-			return fmt.Errorf("read edf game id: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// applyRustKeywordOverrides matches qstat's handling of Rust servers that encode
-// player counts >255 in comma-separated EDF keywords (cp<N> and mp<N>).
-func applyRustKeywordOverrides(info *Info) {
-	if !strings.HasPrefix(info.Keywords, "rust") {
-		return
-	}
-
-	for tag := range strings.SplitSeq(info.Keywords, ",") {
-		if val, ok := strings.CutPrefix(tag, "cp"); ok {
-			if n, err := strconv.ParseInt(val, 10, 64); err == nil && n >= 0 {
-				info.Players = n
-			}
-		} else if val, ok := strings.CutPrefix(tag, "mp"); ok {
-			if n, err := strconv.ParseInt(val, 10, 64); err == nil && n >= 0 {
-				info.MaxPlayers = n
-			}
-		}
-	}
-}
-
-// parseGoldSrcInfo parses the body of an obsolete GoldSrc (0x6D) A2S_INFO response.
-func parseGoldSrcInfo(r *packetReader) (*Info, error) {
-	info := &Info{
-		ResponseType: ResponseTypeGoldSrc,
-	}
-
-	var err error
-	if info.Address, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read goldsrc address: %w", err)
-	}
-	if info.Name, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read goldsrc server name: %w", err)
-	}
-	if info.MapName, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read goldsrc map name: %w", err)
-	}
-	if info.Folder, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read goldsrc folder: %w", err)
-	}
-	if info.Game, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read goldsrc game: %w", err)
-	}
-
-	players, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc players: %w", err)
-	}
-
-	info.Players = int64(players)
-
-	maxPlayers, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc max players: %w", err)
-	}
-
-	info.MaxPlayers = int64(maxPlayers)
-
-	if info.Protocol, err = r.readByte(); err != nil {
-		return nil, fmt.Errorf("read goldsrc protocol: %w", err)
-	}
-
-	srvType, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc server type: %w", err)
-	}
-
-	info.ServerType = ServerType(srvType)
-
-	env, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc environment: %w", err)
-	}
-
-	info.Environment = Environment(env)
-
-	vis, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc visibility: %w", err)
-	}
-
-	info.Visibility = vis != 0
-
-	modFlag, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc mod flag: %w", err)
-	}
-
-	info.Mod = modFlag != 0
-
-	if info.Mod {
-		mod := &ModInfo{}
-		if mod.Link, err = r.readString(); err != nil {
-			return nil, fmt.Errorf("read goldsrc mod link: %w", err)
-		}
-
-		if mod.DownloadLink, err = r.readString(); err != nil {
-			return nil, fmt.Errorf("read goldsrc mod download link: %w", err)
-		}
-
-		// Valve GoldSrc spec includes a NUL separator byte between DownloadLink and Version.
-		if _, err = r.readString(); err != nil {
-			return nil, fmt.Errorf("read goldsrc mod separator: %w", err)
-		}
-
-		if mod.Version, err = r.readUint32(); err != nil {
-			return nil, fmt.Errorf("read goldsrc mod version: %w", err)
-		}
-
-		if mod.Size, err = r.readUint32(); err != nil {
-			return nil, fmt.Errorf("read goldsrc mod size: %w", err)
-		}
-
-		svOnly, err := r.readByte()
-		if err != nil {
-			return nil, fmt.Errorf("read goldsrc mod server only: %w", err)
-		}
-
-		mod.ServerOnly = svOnly != 0
-
-		clDLL, err := r.readByte()
-		if err != nil {
-			return nil, fmt.Errorf("read goldsrc mod custom dll: %w", err)
-		}
-
-		mod.CustomDLL = clDLL != 0
-		info.ModInfo = mod
-	}
-
-	vac, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read goldsrc vac: %w", err)
-	}
-
-	info.VAC = vac != 0
-
-	if info.Bots, err = r.readByte(); err != nil {
-		return nil, fmt.Errorf("read goldsrc bots: %w", err)
-	}
-
-	return info, nil
-}
-
-// ParsePlayers parses an A2S_PLAYER (0x44) response payload (starting at the response type byte).
-// It rejects truncated or overstated player lists strictly, returning nil and an error rather than partial entries.
-func ParsePlayers(payload []byte) ([]Player, error) {
-	r := newPacketReader(payload)
-	respType, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read response type: %w", err)
-	}
-
-	if respType != responsePlayer {
-		return nil, fmt.Errorf("%w: expected 0x%02x, got 0x%02x",
-			errUnexpectedResponse, responsePlayer, respType)
-	}
-
-	count, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read player count: %w", err)
-	}
-
-	players := make([]Player, 0, min(int(count), r.remaining()/10))
-	for range count {
-		if r.remaining() == 0 {
-			return nil, fmt.Errorf("truncated player list: %w", errPacketTooShort)
-		}
-
-		var p Player
-		if p.Index, err = r.readByte(); err != nil {
-			return nil, fmt.Errorf("read player index: %w", err)
-		}
-
-		if p.Name, err = r.readString(); err != nil {
-			return nil, fmt.Errorf("read player name: %w", err)
-		}
-
-		if p.Score, err = r.readInt32(); err != nil {
-			return nil, fmt.Errorf("read player score: %w", err)
-		}
-
-		if p.Duration, err = r.readFloat32(); err != nil {
-			return nil, fmt.Errorf("read player duration: %w", err)
-		}
-		players = append(players, p)
-	}
-
-	return players, nil
-}
-
-// ParseRules parses an A2S_RULES (0x45) response payload (starting at the response type byte).
-// It rejects truncated or overstated rule lists strictly, returning nil and an error rather than partial entries.
-func ParseRules(payload []byte) ([]Rule, error) {
-	r := newPacketReader(payload)
-	respType, err := r.readByte()
-	if err != nil {
-		return nil, fmt.Errorf("read response type: %w", err)
-	}
-
-	if respType != responseRules {
-		return nil, fmt.Errorf("%w: expected 0x%02x, got 0x%02x",
-			errUnexpectedResponse, responseRules, respType,
-		)
-	}
-
-	count, err := r.readUint16()
-	if err != nil {
-		return nil, fmt.Errorf("read rule count: %w", err)
-	}
-
-	rules := make([]Rule, 0, min(int(count), r.remaining()/2))
-	for range count {
-		if r.remaining() == 0 {
-			return nil, fmt.Errorf("truncated rules list: %w", errPacketTooShort)
-		}
-
-		var rule Rule
-		if rule.Name, err = r.readString(); err != nil {
-			return nil, fmt.Errorf("read rule name: %w", err)
-		}
-
-		if rule.Value, err = r.readString(); err != nil {
-			return nil, fmt.Errorf("read rule value: %w", err)
-		}
-
-		rules = append(rules, rule)
-	}
-
-	return rules, nil
+	return combined[4:], nil
 }
 
 type splitFragment struct {
@@ -525,7 +235,29 @@ func parseSplitFragment(raw []byte, kind serverKind) (splitFragment, error) {
 			total:   total,
 			index:   index,
 			kind:    serverKindGoldSrc,
-			payload: bytes.Clone(raw[9:]),
+			payload: raw[9:],
+		}, nil
+	}
+
+	if kind == serverKindSourceLegacy {
+		// Older Source Engine servers (AppIDs 215, 17550, 17700, and 240 protocol 7) omit
+		// the 2-byte split size field:
+		// https://developer.valvesoftware.com/wiki/Server_queries#Multi-packet_Response_Format
+		if len(raw) < 10 {
+			return splitFragment{}, fmt.Errorf("legacy source split packet header: %w", errPacketTooShort)
+		}
+		total := int(raw[8])
+		index := int(raw[9])
+		if total == 0 || total > maxSplitPackets || index >= total {
+			return splitFragment{}, fmt.Errorf("%w: invalid source split index %d/%d", errSplitPacket, index, total)
+		}
+
+		return splitFragment{
+			id:      id,
+			total:   total,
+			index:   index,
+			kind:    serverKindSourceLegacy,
+			payload: raw[10:],
 		}, nil
 	}
 
@@ -546,22 +278,24 @@ func parseSplitFragment(raw []byte, kind serverKind) (splitFragment, error) {
 		index:      index,
 		compressed: id&compressedFlag != 0,
 		kind:       serverKindSource,
-		payload:    bytes.Clone(raw[12:]),
+		payload:    raw[12:],
 	}, nil
 }
 
-// detectSplitKind infers GoldSrc (9-byte) vs Source (12-byte) split framing when
-// unambiguously identifiable (e.g. compressed flag or fragment 0 carrying the inner
-// 0xFFFFFFFF header); otherwise it returns serverKindUnknown.
+// detectSplitKind infers GoldSrc (9-byte), legacy Source (10-byte), or Source (12-byte)
+// split framing when unambiguously identifiable (e.g. compressed flag or fragment 0
+// carrying the inner 0xFFFFFFFF header); otherwise it returns serverKindUnknown.
 func detectSplitKind(raw []byte, id uint32) serverKind {
 	switch {
 	case id&compressedFlag != 0:
 		return serverKindSource
-	case len(raw) < 12:
+	case len(raw) < 10:
 		return serverKindGoldSrc
 	// Packet 0 carries the inner 0xFFFFFFFF header immediately after the split header.
 	case len(raw) >= 16 && raw[9] == 0 && binary.LittleEndian.Uint32(raw[12:16]) == headerSingleUint32:
 		return serverKindSource
+	case len(raw) >= 14 && raw[9] == 0 && binary.LittleEndian.Uint32(raw[10:14]) == headerSingleUint32:
+		return serverKindSourceLegacy
 	case len(raw) >= 13 && (raw[8]>>4) == 0 && (raw[8]&0x0F) >= 2 && binary.LittleEndian.Uint32(raw[9:13]) == headerSingleUint32:
 		return serverKindGoldSrc
 	default:

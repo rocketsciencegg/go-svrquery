@@ -80,6 +80,7 @@ func (c *sliceClient) Address() string {
 
 func FuzzParseInfo(f *testing.F) {
 	f.Add(clienttest.LoadData(f, testdataFS, "source_tf2_info")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "source_the_ship_info")[4:])
 	f.Add(clienttest.LoadData(f, testdataFS, "goldsrc_steam_info")[4:])
 	f.Add(clienttest.LoadData(f, testdataFS, "goldsrc_legacy_info_6d")[4:])
 	f.Add(clienttest.LoadData(f, testdataFS, "goldsrc_legacy_info_49")[4:])
@@ -88,7 +89,8 @@ func FuzzParseInfo(f *testing.F) {
 	f.Add([]byte{byte(ResponseTypeGoldSrc)})
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
-		info, err := ParseInfo(payload)
+		var q Queryer
+		info, err := q.parseInfo(payload)
 		if err != nil {
 			require.Nil(t, info)
 			return
@@ -102,13 +104,20 @@ func FuzzParseInfo(f *testing.F) {
 
 func FuzzParsePlayers(f *testing.F) {
 	f.Add(clienttest.LoadData(f, testdataFS, "source_tf2_players")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "source_the_ship_players")[4:])
 	f.Add([]byte{responsePlayer, 0})
 	f.Add([]byte{responsePlayer, 255})
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
-		players, err := ParsePlayers(payload)
+		var q Queryer
+		players, err := q.parsePlayers(payload)
 		if err != nil {
 			require.Nil(t, players)
+		}
+		shipQ := Queryer{appID: theShipAppID}
+		shipPlayers, err := shipQ.parsePlayers(payload)
+		if err != nil {
+			require.Nil(t, shipPlayers)
 		}
 	})
 }
@@ -119,7 +128,7 @@ func FuzzParseRules(f *testing.F) {
 	f.Add([]byte{responseRules, 0xFF, 0xFF})
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
-		rules, err := ParseRules(payload)
+		rules, err := parseRules(payload)
 		if err != nil {
 			require.Nil(t, rules)
 		}
@@ -162,8 +171,8 @@ func FuzzReadSplitPacket(f *testing.F) {
 			return
 		}
 		sc := &sliceClient{pkts: pkts}
-		q := newQueryer(sc).(*Queryer)
-		q.kind = serverKind(rawKind % 3)
+		q := newQueryer(nil)(sc).(*Queryer)
+		q.kind = serverKind(rawKind % 4)
 
 		payload, err := q.readPacket()
 		if err != nil {

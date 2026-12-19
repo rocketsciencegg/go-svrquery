@@ -30,6 +30,11 @@ type BotCounter interface {
 	NumBotClients() int64
 }
 
+// FrameRater represents something which can return a server frame rate.
+type FrameRater interface {
+	FrameRate() (float32, bool)
+}
+
 // Client is an interface which is implemented by types which can act a query transport.
 type Client interface {
 	io.ReadWriteCloser

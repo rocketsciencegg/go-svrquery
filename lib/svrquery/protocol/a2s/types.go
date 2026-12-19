@@ -11,6 +11,7 @@ var (
 	_ protocol.Mapper      = (*Info)(nil)
 	_ protocol.ServerNamer = (*Info)(nil)
 	_ protocol.BotCounter  = (*Info)(nil)
+	_ protocol.FrameRater  = (*Info)(nil)
 )
 
 // ServerType represents the type of A2S server.
@@ -112,6 +113,19 @@ type ModInfo struct {
 	CustomDLL    bool   `json:"custom_dll"`
 }
 
+// ShipInfo holds game-specific fields present in Source (0x49) responses for The Ship (AppID 2400).
+type ShipInfo struct {
+	Mode      byte `json:"mode"`
+	Witnesses byte `json:"witnesses"`
+	Duration  byte `json:"duration"`
+}
+
+// PerformanceInfo holds optional performance metrics decoded by protocol variants such as a2s-velan.
+type PerformanceInfo struct {
+	FrameRate    *float32 `json:"frame_rate,omitempty"`
+	FrameRateErr error    `json:"-"`
+}
+
 // Info represents a parsed A2S_INFO response from a Source (0x49) or GoldSrc (0x6D) server.
 type Info struct {
 	ResponseType ResponseType `json:"response_type"`
@@ -134,6 +148,12 @@ type Info struct {
 	// GoldSrc mod information (populated when ResponseType == ResponseTypeGoldSrc and Mod is true).
 	Mod     bool     `json:"mod,omitempty"`
 	ModInfo *ModInfo `json:"mod_info,omitempty"`
+
+	// The Ship (AppID 2400) game-specific information (Source only).
+	ShipInfo *ShipInfo `json:"ship_info,omitempty"`
+
+	// Optional performance metrics populated by protocol variants such as a2s-velan.
+	Performance *PerformanceInfo `json:"performance,omitempty"`
 
 	// Extra Data Flag (EDF) fields (Source only).
 	EDF          EDF    `json:"edf,omitempty"`
@@ -170,6 +190,14 @@ func (i *Info) NumBotClients() int64 {
 	return int64(i.Bots)
 }
 
+// FrameRate implements [protocol.FrameRater].
+func (i *Info) FrameRate() (float32, bool) {
+	if i.Performance == nil || i.Performance.FrameRate == nil {
+		return 0, false
+	}
+	return *i.Performance.FrameRate, true
+}
+
 // Is reports whether the response matches the given [ResponseType].
 func (i *Info) Is(rt ResponseType) bool {
 	return i.ResponseType == rt
@@ -180,12 +208,21 @@ func (i *Info) HasEDF(flag EDF) bool {
 	return i.EDF&flag == flag
 }
 
+// ShipPlayerInfo holds trailing per-player stats present in A2S_PLAYER responses
+// for The Ship (AppID 2400).
+type ShipPlayerInfo struct {
+	Deaths int32 `json:"deaths"`
+	Money  int32 `json:"money"`
+}
+
 // Player represents an entry in an A2S_PLAYER (0x44) response.
 type Player struct {
 	Index    byte    `json:"index"`
 	Name     string  `json:"name"`
 	Score    int32   `json:"score"`
 	Duration float32 `json:"duration"`
+	// Ship is populated for The Ship (AppID 2400) when QueryInfo has identified the server.
+	Ship *ShipPlayerInfo `json:"ship,omitempty"`
 }
 
 // Rule represents a key/value entry in an A2S_RULES (0x45) response.

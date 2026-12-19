@@ -18,9 +18,10 @@ func TestQueryErrors(t *testing.T) {
 		mc.On("Write", mock.AnythingOfType("[]uint8")).Return(25, nil).Once()
 		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(resp, nil).Once()
 
-		q := newQueryer(mc)
-		_, err := q.Query()
+		q := newQueryer(nil)(mc)
+		got, err := q.Query()
 		require.ErrorIs(t, err, wantErr)
+		require.True(t, got == nil, "expected untyped nil Responser on error")
 		mc.AssertExpectations(t)
 	}
 
@@ -60,7 +61,7 @@ func TestSplitPacketFailurePreservesCause(t *testing.T) {
 	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
 	mc.On("Read", mock.AnythingOfType("[]uint8")).Return([]byte(nil), os.ErrDeadlineExceeded).Once()
 
-	_, err := newQueryer(mc).Query()
+	_, err := newQueryer(nil)(mc).Query()
 	require.ErrorIs(t, err, errDecompression)
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	mc.AssertExpectations(t)
@@ -130,7 +131,7 @@ func TestRecordedWireFixtures(t *testing.T) {
 			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
 		}
 
-		q := newQueryer(mc).(*Queryer)
+		q := newQueryer(nil)(mc).(*Queryer)
 
 		info, err := q.QueryInfo()
 		require.NoError(t, err)
@@ -189,7 +190,7 @@ func TestRecordedWireFixtures(t *testing.T) {
 			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
 		}
 
-		q := newQueryer(mc).(*Queryer)
+		q := newQueryer(nil)(mc).(*Queryer)
 
 		info, err := q.QueryInfo()
 		require.NoError(t, err)
@@ -232,7 +233,7 @@ func TestRecordedWireFixtures(t *testing.T) {
 		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(info49, nil).Once()
 		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(playersResp, nil).Once()
 
-		q := newQueryer(mc).(*Queryer)
+		q := newQueryer(nil)(mc).(*Queryer)
 
 		info, err := q.QueryInfo()
 		require.NoError(t, err)
@@ -254,6 +255,382 @@ func TestRecordedWireFixtures(t *testing.T) {
 		players, err := q.QueryPlayers()
 		require.NoError(t, err)
 		require.Len(t, players, 21)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("goldsrc_split_rules_with_interleaved_stale_info", func(t *testing.T) {
+		infoResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_info")
+		chalResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_challenge")
+		frag0 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_0")
+		frag1 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_1")
+		staleInfo := clienttest.LoadData(t, testdataFS, "goldsrc_legacy_info_49")
+		chal := chalResp[5:9]
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("139.162.177.77:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
+		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
+		// A delayed trailing 0x49 INFO arrives between RULES fragment 0 and fragment 1;
+		// reassembly must keep fragment 0 and complete when fragment 1 arrives.
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag0, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(staleInfo, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag1, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+
+		_, err := q.QueryInfo()
+		require.NoError(t, err)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 50)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("goldsrc_split_rules_with_interleaved_split_stale_info", func(t *testing.T) {
+		infoResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_info")
+		chalResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_challenge")
+		frag0 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_0")
+		frag1 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_1")
+		staleInfo := clienttest.LoadData(t, testdataFS, "goldsrc_legacy_info_49")
+		chal := chalResp[5:9]
+
+		// Split staleInfo into 7 GoldSrc fragments under a different packet ID so
+		// RULES frag 0 + 7 stale INFO frags = 8 reads before RULES frag 1 arrives.
+		const staleTotal = 7
+		chunkSize := len(staleInfo) / staleTotal
+		makeGoldSrcFrag := func(id uint32, idx, total byte, data []byte) []byte {
+			var b []byte
+			b = binary.LittleEndian.AppendUint32(b, headerSplitUint32)
+			b = binary.LittleEndian.AppendUint32(b, id)
+			b = append(b, (idx<<4)|(total&0x0F))
+			return append(b, data...)
+		}
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("139.162.177.77:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
+		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
+		// RULES frag 0, then 7 fragments of a delayed split INFO with duplicates (0..5 twice,
+		// extra duplicate of 0, then 6 = 15 reads total), then RULES frag 1.
+		staleFrags := make([][]byte, staleTotal)
+		for idx := range staleTotal {
+			start := idx * chunkSize
+			end := start + chunkSize
+			if idx == staleTotal-1 {
+				end = len(staleInfo)
+			}
+			staleFrags[idx] = makeGoldSrcFrag(0x55AA, byte(idx), staleTotal, staleInfo[start:end])
+		}
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag0, nil).Once()
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 6} {
+			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(staleFrags[idx], nil).Once()
+		}
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag1, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+
+		_, err := q.QueryInfo()
+		require.NoError(t, err)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 50)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("source_the_ship_info_and_players", func(t *testing.T) {
+		infoResp := clienttest.LoadData(t, testdataFS, "source_the_ship_info")
+		playersResp := clienttest.LoadData(t, testdataFS, "source_the_ship_players")
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("91.77.165.193:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestPlayer, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(playersResp, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, serverKindSource, q.kind)
+		require.Equal(t, uint16(theShipAppID), q.appID)
+		require.Equal(t, &Info{
+			ResponseType: ResponseTypeSource,
+			Address:      "91.77.165.193:27015",
+			Protocol:     7,
+			Name:         "+1: The Ship",
+			MapName:      "andrea_doria",
+			Folder:       "ship",
+			Game:         "The Ship",
+			AppID:        2400,
+			Players:      0,
+			MaxPlayers:   16,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentWindows,
+			ShipInfo:     &ShipInfo{Mode: 0, Witnesses: 2, Duration: 1},
+			Version:      "1.0.0.16",
+		}, info)
+
+		players, err := q.QueryPlayers()
+		require.NoError(t, err)
+		require.Equal(t, []Player{
+			{Index: 0, Name: "Shipmate1", Score: 0, Duration: -1, Ship: &ShipPlayerInfo{Deaths: 2, Money: 2000}},
+			{Index: 1, Name: "Shipmate2", Score: 1, Duration: -1, Ship: &ShipPlayerInfo{Deaths: 0, Money: 1525}},
+			{Index: 2, Name: "Shipmate3", Score: 0, Duration: -1, Ship: &ShipPlayerInfo{Deaths: 0, Money: 2050}},
+			{Index: 3, Name: "Shipmate4", Score: 0, Duration: -1, Ship: &ShipPlayerInfo{Deaths: 1, Money: 1390}},
+			{Index: 4, Name: "Shipmate5", Score: 2, Duration: -1, Ship: &ShipPlayerInfo{Deaths: 0, Money: 3235}},
+		}, players)
+
+		// Truncating the trailing The Ship (deaths, money) array must fail strictly.
+		partial, err := q.parsePlayers(playersResp[4 : len(playersResp)-4])
+		require.ErrorIs(t, err, errPacketTooShort)
+		require.Nil(t, partial)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("source_the_ship_players_without_prior_info", func(t *testing.T) {
+		playersResp := clienttest.LoadData(t, testdataFS, "source_the_ship_players")
+
+		mc := &clienttest.MockClient{}
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestPlayer, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(playersResp, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		players, err := q.QueryPlayers()
+		require.NoError(t, err)
+		// Without a prior QueryInfo to identify AppID 2400, standard player fields
+		// decode cleanly and Ship remains nil rather than reporting zero stats.
+		require.Equal(t, []Player{
+			{Index: 0, Name: "Shipmate1", Score: 0, Duration: -1},
+			{Index: 1, Name: "Shipmate2", Score: 1, Duration: -1},
+			{Index: 2, Name: "Shipmate3", Score: 0, Duration: -1},
+			{Index: 3, Name: "Shipmate4", Score: 0, Duration: -1},
+			{Index: 4, Name: "Shipmate5", Score: 2, Duration: -1},
+		}, players)
+		mc.AssertExpectations(t)
+	})
+}
+
+func TestVariantComposition(t *testing.T) {
+	t.Run("velan_composes_with_rust_keywords", func(t *testing.T) {
+		wire := &Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     17,
+			Name:         "Velan Rust Hybrid",
+			MapName:      "60.5",
+			Folder:       "rust",
+			Game:         "Rust",
+			Players:      255,
+			MaxPlayers:   255,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			VAC:          true,
+			Version:      "1.0",
+			EDF:          EDFKeywords,
+			Keywords:     "rust,cp312,mp500",
+		}
+		resp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, buildSourceInfoPayload(wire)...)
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("127.0.0.1:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(resp, nil).Once()
+
+		q := newQueryer(&velanVariant)(mc).(*Queryer)
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, int64(312), info.NumClients())
+		require.Equal(t, int64(500), info.MaxClients())
+		require.Equal(t, "60.5", info.Map())
+
+		fps, ok := info.FrameRate()
+		require.True(t, ok)
+		require.InDelta(t, float32(60.5), fps, 1e-5)
+		require.NoError(t, info.Performance.FrameRateErr)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("standalone_parse_info_does_not_apply_velan", func(t *testing.T) {
+		wire := &Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     17,
+			Name:         "Numeric Map Server",
+			MapName:      "60.0",
+			Folder:       "game",
+			Game:         "Game",
+			Players:      1,
+			MaxPlayers:   10,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			Version:      "1.0",
+		}
+		var q Queryer
+		info, err := q.parseInfo(buildSourceInfoPayload(wire))
+		require.NoError(t, err)
+		require.Equal(t, "60.0", info.Map())
+		require.Nil(t, info.Performance)
+		fps, ok := info.FrameRate()
+		require.False(t, ok)
+		require.Zero(t, fps)
+	})
+}
+
+func TestSourceSplitHeaderLayouts(t *testing.T) {
+	expectedRules := []Rule{
+		{Name: "mp_timelimit", Value: "30"},
+		{Name: "sv_gravity", Value: "800"},
+	}
+	full := []byte{0xFF, 0xFF, 0xFF, 0xFF, responseRules}
+	full = binary.LittleEndian.AppendUint16(full, uint16(len(expectedRules)))
+	for _, r := range expectedRules {
+		full = appendCString(full, r.Name)
+		full = appendCString(full, r.Value)
+	}
+	mid := len(full) / 2
+
+	makeSource12 := func(id uint32, idx, total byte, data []byte) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, headerSplitUint32)
+		b = binary.LittleEndian.AppendUint32(b, id)
+		b = append(b, total, idx)
+		b = binary.LittleEndian.AppendUint16(b, 1248)
+		return append(b, data...)
+	}
+	makeSource10 := func(id uint32, idx, total byte, data []byte) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, headerSplitUint32)
+		b = binary.LittleEndian.AppendUint32(b, id)
+		b = append(b, total, idx)
+		return append(b, data...)
+	}
+
+	t.Run("standard_12_byte_late_fragment_zero", func(t *testing.T) {
+		mc := &clienttest.MockClient{}
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource12(101, 1, 2, full[mid:]), nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource12(101, 0, 2, full[:mid]), nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Equal(t, expectedRules, rules)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("legacy_10_byte_late_fragment_zero", func(t *testing.T) {
+		mc := &clienttest.MockClient{}
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource10(202, 1, 2, full[mid:]), nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource10(202, 0, 2, full[:mid]), nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Equal(t, expectedRules, rules)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("legacy_10_byte_after_info_appid_240_proto_7", func(t *testing.T) {
+		infoResp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, buildSourceInfoPayload(&Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     7,
+			Name:         "Legacy CSS",
+			MapName:      "de_dust2",
+			Folder:       "cstrike",
+			Game:         "Counter-Strike: Source",
+			AppID:        240,
+			Players:      4,
+			MaxPlayers:   16,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			Version:      "1.0.0.34",
+		})...)
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("127.0.0.1:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource10(303, 0, 2, full[:mid]), nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource10(303, 1, 2, full[mid:]), nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		_, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, serverKindSourceLegacy, q.kind)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Equal(t, expectedRules, rules)
+		mc.AssertExpectations(t)
+	})
+}
+
+func TestStaleInfoBudgetSharedAcrossSingleAndSplit(t *testing.T) {
+	infoResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_info")
+	chalResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_challenge")
+	frag0 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_0")
+	frag1 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_1")
+	staleInfo := clienttest.LoadData(t, testdataFS, "goldsrc_legacy_info_49")
+	chal := chalResp[5:9]
+
+	t.Run("four_mixed_stale_info_replies_succeed", func(t *testing.T) {
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("139.162.177.77:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
+		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
+		// 1 leading single stale INFO + RULES frag 0 + 3 mid-split stale INFOs = 4 total (at limit), then RULES frag 1.
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(staleInfo, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag0, nil).Once()
+		for range 3 {
+			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(staleInfo, nil).Once()
+		}
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag1, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		_, err := q.QueryInfo()
+		require.NoError(t, err)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 50)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("five_mixed_stale_info_replies_fail", func(t *testing.T) {
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("139.162.177.77:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
+		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
+		// 1 leading single stale INFO + RULES frag 0 + 4 mid-split stale INFOs = 5 total (over limit).
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(staleInfo, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag0, nil).Once()
+		for range 4 {
+			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(staleInfo, nil).Once()
+		}
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		_, err := q.QueryInfo()
+		require.NoError(t, err)
+
+		_, err = q.QueryRules()
+		require.ErrorIs(t, err, errUnexpectedResponse)
 		mc.AssertExpectations(t)
 	})
 }

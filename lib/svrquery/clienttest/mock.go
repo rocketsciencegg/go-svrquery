@@ -1,7 +1,6 @@
 package clienttest
 
 import (
-	"bytes"
 	"io/fs"
 	"path"
 	"testing"
@@ -60,5 +59,5 @@ func LoadData(tb testing.TB, fsys fs.FS, name string) []byte {
 	tb.Helper()
 	d, err := fs.ReadFile(fsys, path.Join("testdata", name))
 	require.NoError(tb, err)
-	return bytes.Clone(d)
+	return d
 }

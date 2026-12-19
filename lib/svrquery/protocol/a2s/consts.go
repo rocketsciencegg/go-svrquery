@@ -29,4 +29,5 @@ const (
 	maxSplitPacketIDs   = 8
 	maxDecompressedSize = 1 << 20 // 1 MiB
 	goldSrcMaxAppID     = 200
+	theShipAppID        = 2400
 )

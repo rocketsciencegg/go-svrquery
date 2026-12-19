@@ -35,6 +35,9 @@ func buildSourceInfoPayload(info *Info) []byte {
 	} else {
 		b = append(b, 0)
 	}
+	if info.ShipInfo != nil {
+		b = append(b, info.ShipInfo.Mode, info.ShipInfo.Witnesses, info.ShipInfo.Duration)
+	}
 	b = appendCString(b, info.Version)
 	if info.EDF != 0 {
 		b = append(b, byte(info.EDF))
@@ -102,6 +105,8 @@ func buildGoldSrcInfoPayload(info *Info) []byte {
 }
 
 func TestParseSourceInfo(t *testing.T) {
+	var q Queryer
+
 	t.Run("without_edf", func(t *testing.T) {
 		expected := &Info{
 			ResponseType: ResponseTypeSource,
@@ -120,7 +125,7 @@ func TestParseSourceInfo(t *testing.T) {
 			Version:      "1.0.0.9",
 		}
 
-		info, err := ParseInfo(buildSourceInfoPayload(expected))
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 		require.True(t, info.Is(ResponseTypeSource))
@@ -153,7 +158,7 @@ func TestParseSourceInfo(t *testing.T) {
 			GameID:       730,
 		}
 
-		info, err := ParseInfo(buildSourceInfoPayload(expected))
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 		require.True(t, info.HasEDF(EDFPort|EDFSteamID|EDFSourceTV|EDFKeywords|EDFGameID))
@@ -181,7 +186,7 @@ func TestParseSourceInfo(t *testing.T) {
 		expected.Players = 312
 		expected.MaxPlayers = 500
 
-		info, err := ParseInfo(buildSourceInfoPayload(wire))
+		info, err := q.parseInfo(buildSourceInfoPayload(wire))
 		require.NoError(t, err)
 		require.Equal(t, &expected, info)
 	})
@@ -204,7 +209,7 @@ func TestParseSourceInfo(t *testing.T) {
 			Keywords:     "rust,cpabc,mp-5,cp10x,mp99y",
 		}
 
-		info, err := ParseInfo(buildSourceInfoPayload(expected))
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 	})
@@ -228,13 +233,39 @@ func TestParseSourceInfo(t *testing.T) {
 			Keywords:     "cp100,mp200,ctf",
 		}
 
-		info, err := ParseInfo(buildSourceInfoPayload(expected))
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
+		require.NoError(t, err)
+		require.Equal(t, expected, info)
+	})
+
+	t.Run("the_ship_mode_zero_with_edf", func(t *testing.T) {
+		expected := &Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     7,
+			Name:         "The Ship Cruise",
+			MapName:      "andrea_doria",
+			Folder:       "ship",
+			Game:         "The Ship",
+			AppID:        2400,
+			Players:      4,
+			MaxPlayers:   16,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentWindows,
+			ShipInfo:     &ShipInfo{Mode: 0, Witnesses: 2, Duration: 1},
+			Version:      "1.0.0.16",
+			EDF:          EDFPort,
+			Port:         27015,
+		}
+
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 	})
 }
 
 func TestParseGoldSrcInfo(t *testing.T) {
+	var q Queryer
+
 	t.Run("without_mod", func(t *testing.T) {
 		expected := &Info{
 			ResponseType: ResponseTypeGoldSrc,
@@ -252,7 +283,7 @@ func TestParseGoldSrcInfo(t *testing.T) {
 			VAC:          true,
 		}
 
-		info, err := ParseInfo(buildGoldSrcInfoPayload(expected))
+		info, err := q.parseInfo(buildGoldSrcInfoPayload(expected))
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 		require.True(t, info.Is(ResponseTypeGoldSrc))
@@ -286,13 +317,15 @@ func TestParseGoldSrcInfo(t *testing.T) {
 			},
 		}
 
-		info, err := ParseInfo(buildGoldSrcInfoPayload(expected))
+		info, err := q.parseInfo(buildGoldSrcInfoPayload(expected))
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 	})
 }
 
 func TestParseInfoMalformedAndTruncated(t *testing.T) {
+	var q Queryer
+
 	baseSource := &Info{
 		ResponseType: ResponseTypeSource,
 		Protocol:     17,
@@ -326,7 +359,7 @@ func TestParseInfoMalformedAndTruncated(t *testing.T) {
 		if cut == edfOffset {
 			continue
 		}
-		_, err := ParseInfo(validSource[:cut])
+		_, err := q.parseInfo(validSource[:cut])
 		require.ErrorIs(t, err, errPacketTooShort, "cut=%d should fail with errPacketTooShort", cut)
 	}
 
@@ -347,15 +380,17 @@ func TestParseInfoMalformedAndTruncated(t *testing.T) {
 		ModInfo:      &ModInfo{Link: "http://a", DownloadLink: "http://b", Version: 1, Size: 2, ServerOnly: true},
 	})
 	for cut := range len(validGoldSrc) {
-		_, err := ParseInfo(validGoldSrc[:cut])
+		_, err := q.parseInfo(validGoldSrc[:cut])
 		require.ErrorIs(t, err, errPacketTooShort, "goldsrc cut=%d should fail", cut)
 	}
 
-	_, err := ParseInfo([]byte{0x99})
+	_, err := q.parseInfo([]byte{0x99})
 	require.ErrorIs(t, err, errUnexpectedResponse)
 }
 
 func TestParsePlayersAndRules(t *testing.T) {
+	var q Queryer
+
 	t.Run("players", func(t *testing.T) {
 		var b []byte
 		b = append(b, responsePlayer, 2, 0)
@@ -367,14 +402,14 @@ func TestParsePlayersAndRules(t *testing.T) {
 		b = binary.LittleEndian.AppendUint32(b, ^uint32(2)) // -3 in two's complement
 		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(10.25))
 
-		players, err := ParsePlayers(b)
+		players, err := q.parsePlayers(b)
 		require.NoError(t, err)
 		require.Equal(t, []Player{
 			{Index: 0, Name: "Alice", Score: 42, Duration: 123.5},
 			{Index: 1, Name: "Bob", Score: -3, Duration: 10.25},
 		}, players)
 
-		_, err = ParsePlayers(b[:len(b)-2])
+		_, err = q.parsePlayers(b[:len(b)-2])
 		require.ErrorIs(t, err, errPacketTooShort)
 
 		// Advertise 2 players but include only 1 complete entry; strict rejection returns nil.
@@ -383,7 +418,7 @@ func TestParsePlayersAndRules(t *testing.T) {
 		overstated = appendCString(overstated, "Alice")
 		overstated = binary.LittleEndian.AppendUint32(overstated, uint32(42))
 		overstated = binary.LittleEndian.AppendUint32(overstated, math.Float32bits(123.5))
-		partialPlayers, err := ParsePlayers(overstated)
+		partialPlayers, err := q.parsePlayers(overstated)
 		require.ErrorIs(t, err, errPacketTooShort)
 		require.Nil(t, partialPlayers)
 	})
@@ -397,14 +432,14 @@ func TestParsePlayersAndRules(t *testing.T) {
 		b = appendCString(b, "sv_gravity")
 		b = appendCString(b, "800")
 
-		rules, err := ParseRules(b)
+		rules, err := parseRules(b)
 		require.NoError(t, err)
 		require.Equal(t, []Rule{
 			{Name: "mp_timelimit", Value: "30"},
 			{Name: "sv_gravity", Value: "800"},
 		}, rules)
 
-		_, err = ParseRules(b[:len(b)-1])
+		_, err = parseRules(b[:len(b)-1])
 		require.ErrorIs(t, err, errPacketTooShort)
 
 		// Advertise 2 rules but include only 1 complete entry; strict rejection returns nil.
@@ -413,7 +448,7 @@ func TestParsePlayersAndRules(t *testing.T) {
 		overstated = binary.LittleEndian.AppendUint16(overstated, 2)
 		overstated = appendCString(overstated, "mp_timelimit")
 		overstated = appendCString(overstated, "30")
-		partialRules, err := ParseRules(overstated)
+		partialRules, err := parseRules(overstated)
 		require.ErrorIs(t, err, errPacketTooShort)
 		require.Nil(t, partialRules)
 	})
