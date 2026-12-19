@@ -405,6 +405,7 @@ func parseGoldSrcInfo(r *packetReader) (*Info, error) {
 }
 
 // ParsePlayers parses an A2S_PLAYER (0x44) response payload (starting at the response type byte).
+// It rejects truncated or overstated player lists strictly, returning nil and an error rather than partial entries.
 func ParsePlayers(payload []byte) ([]Player, error) {
 	r := newPacketReader(payload)
 	respType, err := r.readByte()
@@ -451,6 +452,7 @@ func ParsePlayers(payload []byte) ([]Player, error) {
 }
 
 // ParseRules parses an A2S_RULES (0x45) response payload (starting at the response type byte).
+// It rejects truncated or overstated rule lists strictly, returning nil and an error rather than partial entries.
 func ParseRules(payload []byte) ([]Rule, error) {
 	r := newPacketReader(payload)
 	respType, err := r.readByte()

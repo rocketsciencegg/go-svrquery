@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -338,6 +340,85 @@ func TestLoopbackPlayersAndRules(t *testing.T) {
 	players, err := q.QueryPlayers()
 	require.NoError(t, err)
 	require.Equal(t, expectedPlayers, players)
+
+	rules, err := q.QueryRules()
+	require.NoError(t, err)
+	require.Equal(t, expectedRules, rules)
+}
+
+func TestLoopbackLargeUnsplitRules(t *testing.T) {
+	// Build a valid unsplit A2S_RULES datagram larger than 4 KiB (~6 KiB).
+	const ruleCount = 80
+	val := strings.Repeat("x", 64)
+	expectedRules := make([]a2s.Rule, 0, ruleCount)
+	payload := binary.LittleEndian.AppendUint16([]byte{wireResponseRules}, ruleCount)
+	for i := range ruleCount {
+		rule := a2s.Rule{Name: fmt.Sprintf("rule_%03d", i), Value: val}
+		expectedRules = append(expectedRules, rule)
+		payload = appendCString(payload, rule.Name)
+		payload = appendCString(payload, rule.Value)
+	}
+	respPkt := frameSingle(payload)
+	require.Greater(t, len(respPkt), 4096)
+
+	addr := startMockUDPServer(t, func(conn *net.UDPConn, remote *net.UDPAddr, _ []byte) error {
+		_, err := conn.WriteToUDP(respPkt, remote)
+		return err
+	})
+
+	c, err := svrquery.NewClient("a2s", addr, svrquery.WithTimeout(time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	q, ok := c.Queryer.(*a2s.Queryer)
+	require.True(t, ok)
+
+	rules, err := q.QueryRules()
+	require.NoError(t, err)
+	require.Equal(t, expectedRules, rules)
+}
+
+func TestLoopbackStandaloneRulesReverseOrderSplit(t *testing.T) {
+	// Standalone QueryRules (unknown server framing) receiving 40 uncompressed Source
+	// split fragments in reverse order so fragment 0 arrives last.
+	const fragCount = 40
+	expectedRules := make([]a2s.Rule, 0, fragCount)
+	payload := binary.LittleEndian.AppendUint16([]byte{wireResponseRules}, fragCount)
+	for i := range fragCount {
+		rule := a2s.Rule{Name: fmt.Sprintf("k_%02d", i), Value: strings.Repeat("v", 24)}
+		expectedRules = append(expectedRules, rule)
+		payload = appendCString(payload, rule.Name)
+		payload = appendCString(payload, rule.Value)
+	}
+	full := frameSingle(payload)
+	chunkSize := len(full) / fragCount
+
+	addr := startMockUDPServer(t, func(conn *net.UDPConn, remote *net.UDPAddr, _ []byte) error {
+		for idx := fragCount - 1; idx >= 0; idx-- {
+			start := idx * chunkSize
+			end := start + chunkSize
+			if idx == fragCount-1 {
+				end = len(full)
+			}
+			var frag []byte
+			frag = binary.LittleEndian.AppendUint32(frag, 0xFFFFFFFE)
+			frag = binary.LittleEndian.AppendUint32(frag, 12345)
+			frag = append(frag, byte(fragCount), byte(idx))
+			frag = binary.LittleEndian.AppendUint16(frag, 1248)
+			frag = append(frag, full[start:end]...)
+			if _, err := conn.WriteToUDP(frag, remote); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	c, err := svrquery.NewClient("a2s", addr, svrquery.WithTimeout(time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	q, ok := c.Queryer.(*a2s.Queryer)
+	require.True(t, ok)
 
 	rules, err := q.QueryRules()
 	require.NoError(t, err)

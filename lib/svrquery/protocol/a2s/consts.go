@@ -12,7 +12,7 @@ const (
 	responsePlayer    byte = 0x44 // 'D'
 	responseRules     byte = 0x45 // 'E'
 
-	defaultReadBufferSize = 4096
+	defaultReadBufferSize = 65535
 
 	// infoQueryPayload is the NUL-terminated A2S_INFO request payload.
 	infoQueryPayload = "Source Engine Query\x00"

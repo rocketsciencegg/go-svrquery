@@ -186,6 +186,29 @@ func TestParseSourceInfo(t *testing.T) {
 		require.Equal(t, &expected, info)
 	})
 
+	t.Run("rust_invalid_keywords_preserve_counts", func(t *testing.T) {
+		expected := &Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     17,
+			Name:         "Rust Invalid Tags",
+			MapName:      "Procedural Map",
+			Folder:       "rust",
+			Game:         "Rust",
+			Players:      42,
+			MaxPlayers:   100,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			VAC:          true,
+			Version:      "2450",
+			EDF:          EDFKeywords,
+			Keywords:     "rust,cpabc,mp-5,cp10x,mp99y",
+		}
+
+		info, err := ParseInfo(buildSourceInfoPayload(expected))
+		require.NoError(t, err)
+		require.Equal(t, expected, info)
+	})
+
 	t.Run("non_rust_keywords_do_not_override_counts", func(t *testing.T) {
 		expected := &Info{
 			ResponseType: ResponseTypeSource,
@@ -353,6 +376,16 @@ func TestParsePlayersAndRules(t *testing.T) {
 
 		_, err = ParsePlayers(b[:len(b)-2])
 		require.ErrorIs(t, err, errPacketTooShort)
+
+		// Advertise 2 players but include only 1 complete entry; strict rejection returns nil.
+		var overstated []byte
+		overstated = append(overstated, responsePlayer, 2, 0)
+		overstated = appendCString(overstated, "Alice")
+		overstated = binary.LittleEndian.AppendUint32(overstated, uint32(42))
+		overstated = binary.LittleEndian.AppendUint32(overstated, math.Float32bits(123.5))
+		partialPlayers, err := ParsePlayers(overstated)
+		require.ErrorIs(t, err, errPacketTooShort)
+		require.Nil(t, partialPlayers)
 	})
 
 	t.Run("rules", func(t *testing.T) {
@@ -373,6 +406,16 @@ func TestParsePlayersAndRules(t *testing.T) {
 
 		_, err = ParseRules(b[:len(b)-1])
 		require.ErrorIs(t, err, errPacketTooShort)
+
+		// Advertise 2 rules but include only 1 complete entry; strict rejection returns nil.
+		var overstated []byte
+		overstated = append(overstated, responseRules)
+		overstated = binary.LittleEndian.AppendUint16(overstated, 2)
+		overstated = appendCString(overstated, "mp_timelimit")
+		overstated = appendCString(overstated, "30")
+		partialRules, err := ParseRules(overstated)
+		require.ErrorIs(t, err, errPacketTooShort)
+		require.Nil(t, partialRules)
 	})
 }
 

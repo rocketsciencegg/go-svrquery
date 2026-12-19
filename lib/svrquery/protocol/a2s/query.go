@@ -73,8 +73,9 @@ func (q *Queryer) QueryInfo() (*Info, error) {
 				return nil, err
 			}
 			// Modern Steam GoldSrc servers (CS 1.6, HL1, TFC, etc.) reply with 0x49
-			// Source info format but still use 9-byte GoldSrc split headers; qstat
-			// identifies them by AppID < 200 (ignoring AppID 0 used by >16-bit IDs).
+			// Source info format but still use 9-byte GoldSrc split headers. Use a
+			// deliberate heuristic inspired by qstat's < 200 threshold, decoding the
+			// full uint16 AppID and excluding 0 (used by >16-bit AppIDs).
 			if info.Is(ResponseTypeGoldSrc) || (info.AppID > 0 && info.AppID < goldSrcMaxAppID) {
 				q.kind = serverKindGoldSrc
 			} else {
@@ -187,14 +188,15 @@ func (q *Queryer) readPacket() ([]byte, error) {
 
 // splitStream tracks reassembly state for a single split-packet ID.
 type splitStream struct {
-	id         uint32
-	kind       serverKind
-	pending    [][]byte
-	fragments  [][]byte
-	totalFrags int
-	received   int
-	totalLen   int
-	compressed bool
+	id           uint32
+	kind         serverKind
+	pending      [][]byte
+	pendingBytes int
+	fragments    [][]byte
+	totalFrags   int
+	received     int
+	totalLen     int
+	compressed   bool
 }
 
 // add decodes and stores raw into the stream, returning true once all fragments are present.
@@ -202,7 +204,15 @@ func (s *splitStream) add(raw []byte) (bool, error) {
 	if s.kind == serverKindUnknown {
 		s.kind = detectSplitKind(raw, s.id)
 		if s.kind == serverKindUnknown {
+			if len(s.pending) >= maxSplitPackets {
+				return false, fmt.Errorf("%w: too many unclassified fragments", errSplitPacket)
+			}
+			if s.pendingBytes+len(raw) > maxDecompressedSize {
+				return false, fmt.Errorf("%w: unclassified split payload exceeds limit %d",
+					errSplitPacket, maxDecompressedSize)
+			}
 			s.pending = append(s.pending, bytes.Clone(raw))
+			s.pendingBytes += len(raw)
 			return false, nil
 		}
 		for _, p := range s.pending {
@@ -211,6 +221,7 @@ func (s *splitStream) add(raw []byte) (bool, error) {
 			}
 		}
 		s.pending = nil
+		s.pendingBytes = 0
 	}
 
 	if err := s.addDecoded(raw); err != nil {
@@ -314,7 +325,7 @@ func (q *Queryer) readSplitPacket(first, buf []byte) ([]byte, error) {
 			}
 		}
 		if maxKnown == 0 {
-			return maxSplitPacketIDs*4 + 4
+			return maxSplitPackets*2 + 4
 		}
 		return min(maxSplitPackets*2+4, maxKnown*2+4)
 	}
