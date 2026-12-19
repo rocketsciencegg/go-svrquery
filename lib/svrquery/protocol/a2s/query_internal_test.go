@@ -66,6 +66,27 @@ func TestSplitPacketFailurePreservesCause(t *testing.T) {
 	mc.AssertExpectations(t)
 }
 
+func TestSplitStreamPayloadSizeLimit(t *testing.T) {
+	s := &splitStream{id: 1, kind: serverKindSource}
+	chunk := make([]byte, 64*1024)
+	total := byte(20) // 20 * 64 KiB = 1.25 MiB > 1 MiB limit
+
+	var lastErr error
+	for idx := range total {
+		var frag []byte
+		frag = binary.LittleEndian.AppendUint32(frag, headerSplitUint32)
+		frag = binary.LittleEndian.AppendUint32(frag, 1)
+		frag = append(frag, total, idx)
+		frag = binary.LittleEndian.AppendUint16(frag, 1248)
+		frag = append(frag, chunk...)
+		if _, err := s.add(frag); err != nil {
+			lastErr = err
+			break
+		}
+	}
+	require.ErrorIs(t, lastErr, errSplitPacket)
+}
+
 func TestDecompressSplitPayloadErrors(t *testing.T) {
 	_, err := decompressSplitPayload([]byte{1, 2, 3})
 	require.ErrorIs(t, err, errDecompression)
@@ -87,12 +108,10 @@ func TestDecompressSplitPayloadErrors(t *testing.T) {
 }
 
 func TestRecordedWireFixtures(t *testing.T) {
-	const testDir = "testdata"
-
 	t.Run("source_tf2_info_players_and_split_rules", func(t *testing.T) {
-		chalResp := clienttest.LoadData(t, testDir, "source_tf2_challenge")
-		infoResp := clienttest.LoadData(t, testDir, "source_tf2_info")
-		playersResp := clienttest.LoadData(t, testDir, "source_tf2_players")
+		chalResp := clienttest.LoadData(t, testdataFS, "source_tf2_challenge")
+		infoResp := clienttest.LoadData(t, testdataFS, "source_tf2_info")
+		playersResp := clienttest.LoadData(t, testdataFS, "source_tf2_players")
 		chal := chalResp[5:9]
 
 		mc := &clienttest.MockClient{}
@@ -107,7 +126,7 @@ func TestRecordedWireFixtures(t *testing.T) {
 
 		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
 		for i := range 5 {
-			frag := clienttest.LoadData(t, testDir, fmt.Sprintf("source_tf2_rules_%d", i))
+			frag := clienttest.LoadData(t, testdataFS, fmt.Sprintf("source_tf2_rules_%d", i))
 			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
 		}
 
@@ -153,8 +172,8 @@ func TestRecordedWireFixtures(t *testing.T) {
 	})
 
 	t.Run("goldsrc_steam_info_and_split_rules", func(t *testing.T) {
-		infoResp := clienttest.LoadData(t, testDir, "goldsrc_steam_info")
-		chalResp := clienttest.LoadData(t, testDir, "goldsrc_steam_challenge")
+		infoResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_info")
+		chalResp := clienttest.LoadData(t, testdataFS, "goldsrc_steam_challenge")
 		chal := chalResp[5:9]
 
 		mc := &clienttest.MockClient{}
@@ -166,7 +185,7 @@ func TestRecordedWireFixtures(t *testing.T) {
 		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
 		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
 		for i := range 2 {
-			frag := clienttest.LoadData(t, testDir, fmt.Sprintf("goldsrc_steam_rules_%d", i))
+			frag := clienttest.LoadData(t, testdataFS, fmt.Sprintf("goldsrc_steam_rules_%d", i))
 			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
 		}
 
@@ -201,9 +220,9 @@ func TestRecordedWireFixtures(t *testing.T) {
 	})
 
 	t.Run("goldsrc_legacy_dual_info_and_trailing_drain", func(t *testing.T) {
-		info6D := clienttest.LoadData(t, testDir, "goldsrc_legacy_info_6d")
-		info49 := clienttest.LoadData(t, testDir, "goldsrc_legacy_info_49")
-		playersResp := clienttest.LoadData(t, testDir, "source_tf2_players")
+		info6D := clienttest.LoadData(t, testdataFS, "goldsrc_legacy_info_6d")
+		info49 := clienttest.LoadData(t, testdataFS, "goldsrc_legacy_info_49")
+		playersResp := clienttest.LoadData(t, testdataFS, "source_tf2_players")
 
 		mc := &clienttest.MockClient{}
 		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()

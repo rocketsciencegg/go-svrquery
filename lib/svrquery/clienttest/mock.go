@@ -1,8 +1,9 @@
 package clienttest
 
 import (
-	"io/ioutil"
-	"path/filepath"
+	"bytes"
+	"io/fs"
+	"path"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -54,8 +55,10 @@ func (mc *MockClient) Key() string {
 	return args.String(0)
 }
 
-func LoadData(t *testing.T, fileParts ...string) []byte {
-	d, err := ioutil.ReadFile(filepath.Join(fileParts...))
-	require.NoError(t, err)
-	return d
+// LoadData reads a test fixture from testdata/<name> inside fsys.
+func LoadData(tb testing.TB, fsys fs.FS, name string) []byte {
+	tb.Helper()
+	d, err := fs.ReadFile(fsys, path.Join("testdata", name))
+	require.NoError(tb, err)
+	return bytes.Clone(d)
 }

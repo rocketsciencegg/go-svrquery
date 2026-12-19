@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"embed"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -17,10 +18,12 @@ import (
 )
 
 const (
-	testDir           = "testdata"
 	testKey           = "AABBCCddeeffgghhkkllmmNN"
 	testEncryptionKey = "Z2ZkZ3Nnbmpza2U0cnRyZQ=="
 )
+
+//go:embed testdata/*
+var testdataFS embed.FS
 
 var (
 	base = Info{
@@ -211,8 +214,8 @@ func TestQuery(t *testing.T) {
 				version: tc.version,
 			}
 
-			req := clienttest.LoadData(t, testDir, tc.request)
-			resp := clienttest.LoadData(t, testDir, tc.response)
+			req := clienttest.LoadData(t, testdataFS, tc.request)
+			resp := clienttest.LoadData(t, testdataFS, tc.response)
 
 			if tc.expEncypted {
 				req[5] = tc.version

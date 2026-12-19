@@ -1,23 +1,18 @@
 package a2s
 
 import (
+	"embed"
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"testing"
+
+	"github.com/multiplay/go-svrquery/lib/svrquery/clienttest"
+	"github.com/stretchr/testify/require"
 )
 
-// loadFuzzSeed reads a recorded wire fixture from testdata for seeding a fuzz target.
-func loadFuzzSeed(f *testing.F, name string) []byte {
-	f.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", name))
-	if err != nil {
-		f.Fatalf("read seed %s: %v", name, err)
-	}
-	return b
-}
+//go:embed testdata/*
+var testdataFS embed.FS
 
 // packDatagrams encodes a slice of UDP datagrams as uint16 length-prefixed records for fuzzing.
 func packDatagrams(pkts ...[]byte) []byte {
@@ -84,10 +79,10 @@ func (c *sliceClient) Address() string {
 }
 
 func FuzzParseInfo(f *testing.F) {
-	f.Add(loadFuzzSeed(f, "source_tf2_info")[4:])
-	f.Add(loadFuzzSeed(f, "goldsrc_steam_info")[4:])
-	f.Add(loadFuzzSeed(f, "goldsrc_legacy_info_6d")[4:])
-	f.Add(loadFuzzSeed(f, "goldsrc_legacy_info_49")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "source_tf2_info")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "goldsrc_steam_info")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "goldsrc_legacy_info_6d")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "goldsrc_legacy_info_49")[4:])
 	f.Add([]byte{})
 	f.Add([]byte{byte(ResponseTypeSource)})
 	f.Add([]byte{byte(ResponseTypeGoldSrc)})
@@ -95,32 +90,25 @@ func FuzzParseInfo(f *testing.F) {
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		info, err := ParseInfo(payload)
 		if err != nil {
-			if info != nil {
-				t.Fatalf("expected nil info on error %v, got %#v", err, info)
-			}
+			require.Nil(t, info)
 			return
 		}
-		if info == nil {
-			t.Fatal("expected non-nil info on nil error")
-		}
-		if !info.Is(ResponseTypeSource) && !info.Is(ResponseTypeGoldSrc) {
-			t.Fatalf("unexpected response type: 0x%02x", info.ResponseType)
-		}
-		if info.NumClients() < 0 || info.MaxClients() < 0 {
-			t.Fatalf("negative player counts: %d/%d", info.NumClients(), info.MaxClients())
-		}
+		require.NotNil(t, info)
+		require.True(t, info.Is(ResponseTypeSource) || info.Is(ResponseTypeGoldSrc), "unexpected response type: 0x%02x", info.ResponseType)
+		require.GreaterOrEqual(t, info.NumClients(), int64(0))
+		require.GreaterOrEqual(t, info.MaxClients(), int64(0))
 	})
 }
 
 func FuzzParsePlayers(f *testing.F) {
-	f.Add(loadFuzzSeed(f, "source_tf2_players")[4:])
+	f.Add(clienttest.LoadData(f, testdataFS, "source_tf2_players")[4:])
 	f.Add([]byte{responsePlayer, 0})
 	f.Add([]byte{responsePlayer, 255})
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		players, err := ParsePlayers(payload)
-		if err != nil && players != nil {
-			t.Fatalf("expected nil players on error %v, got %d entries", err, len(players))
+		if err != nil {
+			require.Nil(t, players)
 		}
 	})
 }
@@ -132,8 +120,8 @@ func FuzzParseRules(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		rules, err := ParseRules(payload)
-		if err != nil && rules != nil {
-			t.Fatalf("expected nil rules on error %v, got %d entries", err, len(rules))
+		if err != nil {
+			require.Nil(t, rules)
 		}
 	})
 }
@@ -146,25 +134,21 @@ func FuzzDecompressSplitPayload(f *testing.F) {
 	f.Fuzz(func(t *testing.T, combined []byte) {
 		out, err := decompressSplitPayload(combined)
 		if err != nil {
-			if out != nil {
-				t.Fatalf("expected nil output on error %v", err)
-			}
+			require.Nil(t, out)
 			return
 		}
-		if len(out) > maxDecompressedSize {
-			t.Fatalf("decompressed size %d exceeds limit %d", len(out), maxDecompressedSize)
-		}
+		require.LessOrEqual(t, len(out), maxDecompressedSize)
 	})
 }
 
 func FuzzReadSplitPacket(f *testing.F) {
 	tf2Frags := make([][]byte, 5)
 	for i := range 5 {
-		tf2Frags[i] = loadFuzzSeed(f, fmt.Sprintf("source_tf2_rules_%d", i))
+		tf2Frags[i] = clienttest.LoadData(f, testdataFS, fmt.Sprintf("source_tf2_rules_%d", i))
 	}
 	gsFrags := make([][]byte, 2)
 	for i := range 2 {
-		gsFrags[i] = loadFuzzSeed(f, fmt.Sprintf("goldsrc_steam_rules_%d", i))
+		gsFrags[i] = clienttest.LoadData(f, testdataFS, fmt.Sprintf("goldsrc_steam_rules_%d", i))
 	}
 
 	f.Add(uint8(serverKindSource), packDatagrams(tf2Frags...))
@@ -182,8 +166,8 @@ func FuzzReadSplitPacket(f *testing.F) {
 		q.kind = serverKind(rawKind % 3)
 
 		payload, err := q.readPacket()
-		if err != nil && payload != nil {
-			t.Fatalf("expected nil payload on error %v", err)
+		if err != nil {
+			require.Nil(t, payload)
 		}
 	})
 }

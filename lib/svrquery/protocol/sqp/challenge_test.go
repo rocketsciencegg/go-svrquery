@@ -30,8 +30,8 @@ func TestChallenge(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := clienttest.LoadData(t, testDir, "challenge_"+tc.name+"_request")
-			resp := clienttest.LoadData(t, testDir, "challenge_"+tc.name+"_response")
+			req := clienttest.LoadData(t, testdataFS, "challenge_"+tc.name+"_request")
+			resp := clienttest.LoadData(t, testdataFS, "challenge_"+tc.name+"_response")
 
 			m, c := newClient(ServerInfo)
 			m.On("Write", req).Return(len(req), nil)

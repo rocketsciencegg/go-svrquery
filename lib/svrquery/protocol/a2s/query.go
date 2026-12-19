@@ -257,6 +257,9 @@ func (s *splitStream) addDecoded(raw []byte) error {
 			errSplitPacket, frag.total, s.totalFrags)
 	}
 	if s.fragments[frag.index] == nil {
+		if s.totalLen+len(frag.payload) > maxDecompressedSize {
+			return fmt.Errorf("%w: split payload exceeds limit %d", errSplitPacket, maxDecompressedSize)
+		}
 		s.fragments[frag.index] = frag.payload
 		s.received++
 		s.totalLen += len(frag.payload)

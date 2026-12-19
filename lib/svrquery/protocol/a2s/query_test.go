@@ -659,7 +659,7 @@ func TestLoopbackContextCancelClosesClient(t *testing.T) {
 	select {
 	case <-received:
 	case <-time.After(time.Second):
-		t.Fatal("server did not receive query packet")
+		require.FailNow(t, "server did not receive query packet")
 	}
 
 	cancel()
@@ -668,7 +668,7 @@ func TestLoopbackContextCancelClosesClient(t *testing.T) {
 	case qErr := <-errCh:
 		require.Error(t, qErr)
 	case <-time.After(time.Second):
-		t.Fatal("Query did not unblock after context cancellation / Close")
+		require.FailNow(t, "Query did not unblock after context cancellation / Close")
 	}
 	require.NoError(t, <-closeErrCh)
 	wg.Wait()
