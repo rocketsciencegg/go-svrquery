@@ -17,6 +17,7 @@ var _ protocol.Queryer = (*Queryer)(nil)
 type Queryer struct {
 	c         protocol.Client
 	bufSize   int
+	buf       []byte
 	kind      serverKind
 	appID     uint16
 	variant   *variant
@@ -233,11 +234,19 @@ func (q *Queryer) readPacket() ([]byte, error) {
 	return q.readPacketFiltered(nil)
 }
 
+// readBuf returns a reusable scratch read buffer sized to q.bufSize.
+func (q *Queryer) readBuf() []byte {
+	if len(q.buf) < q.bufSize {
+		q.buf = make([]byte, q.bufSize)
+	}
+	return q.buf[:q.bufSize]
+}
+
 // readPacketFiltered reads one logical A2S packet; when staleBudget is non-nil,
 // A2S_INFO responses arriving mid-split consume from *staleBudget without
 // discarding partially assembled split streams.
 func (q *Queryer) readPacketFiltered(staleBudget *int) ([]byte, error) {
-	buf := make([]byte, q.bufSize)
+	buf := q.readBuf()
 	n, err := q.c.Read(buf)
 	if err != nil {
 		return nil, err

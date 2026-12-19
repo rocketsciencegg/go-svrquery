@@ -2,6 +2,7 @@ package a2s
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"testing"
@@ -574,6 +575,87 @@ func TestSourceSplitHeaderLayouts(t *testing.T) {
 		require.Equal(t, expectedRules, rules)
 		mc.AssertExpectations(t)
 	})
+
+	// Compressed 10-byte legacy Source split (same bzip2 fixture as TestLoopbackCompressedSplitPacket,
+	// without the 2-byte split size field).
+	bz2Data, err := hex.DecodeString(
+		"425a68393141592653592bac8bc9000022ff82f010200040037840082008008eafdf0000100000a00048a9ea0069e89a6d2610d3d4f50a4f49a1a7a11a321843348d107c8b3241590cb427bdc76c098a183ae006cbb69a0f5c5e15c689ed547b98960360d104d15b79b1f0b8bb9229c284815d645e48",
+	)
+	require.NoError(t, err)
+	var compressedPayload []byte
+	compressedPayload = binary.LittleEndian.AppendUint32(compressedPayload, 69)
+	compressedPayload = binary.LittleEndian.AppendUint32(compressedPayload, 0x1e6c8281)
+	compressedPayload = append(compressedPayload, bz2Data...)
+	compMid := len(compressedPayload) / 2
+	compFrag0 := makeSource10(compressedFlag|1, 0, 2, compressedPayload[:compMid])
+	compFrag1 := makeSource10(compressedFlag|1, 1, 2, compressedPayload[compMid:])
+
+	expectedCompressed := &Info{
+		ResponseType: ResponseTypeSource,
+		Address:      "127.0.0.1:27015",
+		Protocol:     17,
+		Name:         "Compressed Server",
+		MapName:      "de_dust2",
+		Folder:       "csgo",
+		Game:         "Counter-Strike",
+		AppID:        730,
+		Players:      10,
+		MaxPlayers:   32,
+		Bots:         2,
+		ServerType:   serverTypeDedicated,
+		Environment:  environmentLinux,
+		VAC:          true,
+		Version:      "1.38.0",
+	}
+
+	t.Run("legacy_10_byte_compressed_late_fragment_zero", func(t *testing.T) {
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("127.0.0.1:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(compFrag1, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(compFrag0, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, expectedCompressed, info)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("legacy_10_byte_compressed_after_legacy_info", func(t *testing.T) {
+		legacyInfoResp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, buildSourceInfoPayload(&Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     7,
+			Name:         "Legacy CSS",
+			MapName:      "de_dust2",
+			Folder:       "cstrike",
+			Game:         "Counter-Strike: Source",
+			AppID:        240,
+			Players:      4,
+			MaxPlayers:   16,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			Version:      "1.0.0.34",
+		})...)
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("127.0.0.1:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(legacyInfoResp, nil).Once()
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(compFrag0, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(compFrag1, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		_, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, serverKindSourceLegacy, q.kind)
+
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, expectedCompressed, info)
+		mc.AssertExpectations(t)
+	})
 }
 
 func TestStaleInfoBudgetSharedAcrossSingleAndSplit(t *testing.T) {
@@ -633,4 +715,18 @@ func TestStaleInfoBudgetSharedAcrossSingleAndSplit(t *testing.T) {
 		require.ErrorIs(t, err, errUnexpectedResponse)
 		mc.AssertExpectations(t)
 	})
+}
+
+func BenchmarkQueryInfoChallenged(b *testing.B) {
+	chalResp := clienttest.LoadData(b, testdataFS, "source_tf2_challenge")
+	infoResp := clienttest.LoadData(b, testdataFS, "source_tf2_info")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		sc := &sliceClient{pkts: [][]byte{chalResp, infoResp}}
+		q := newQueryer(nil)(sc).(*Queryer)
+		info, err := q.QueryInfo()
+		require.NoError(b, err)
+		require.Equal(b, uint16(440), info.AppID)
+	}
 }

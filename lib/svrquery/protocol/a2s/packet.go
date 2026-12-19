@@ -239,30 +239,17 @@ func parseSplitFragment(raw []byte, kind serverKind) (splitFragment, error) {
 		}, nil
 	}
 
+	// Source Engine split format: 4-byte header + 4-byte id + 1-byte total + 1-byte index,
+	// plus an optional 2-byte split size omitted by older Source servers (AppIDs 215, 17550,
+	// 17700, and 240 protocol 7):
+	// https://developer.valvesoftware.com/wiki/Server_queries#Multi-packet_Response_Format
+	hdrLen := 12
 	if kind == serverKindSourceLegacy {
-		// Older Source Engine servers (AppIDs 215, 17550, 17700, and 240 protocol 7) omit
-		// the 2-byte split size field:
-		// https://developer.valvesoftware.com/wiki/Server_queries#Multi-packet_Response_Format
-		if len(raw) < 10 {
-			return splitFragment{}, fmt.Errorf("legacy source split packet header: %w", errPacketTooShort)
-		}
-		total := int(raw[8])
-		index := int(raw[9])
-		if total == 0 || total > maxSplitPackets || index >= total {
-			return splitFragment{}, fmt.Errorf("%w: invalid source split index %d/%d", errSplitPacket, index, total)
-		}
-
-		return splitFragment{
-			id:      id,
-			total:   total,
-			index:   index,
-			kind:    serverKindSourceLegacy,
-			payload: raw[10:],
-		}, nil
+		hdrLen = 10
+	} else {
+		kind = serverKindSource
 	}
-
-	// Source Engine (HL2) split format: 4-byte header + 4-byte id + 1-byte total + 1-byte index + 2-byte split size.
-	if len(raw) < 12 {
+	if len(raw) < hdrLen {
 		return splitFragment{}, fmt.Errorf("source split packet header: %w", errPacketTooShort)
 	}
 
@@ -277,18 +264,33 @@ func parseSplitFragment(raw []byte, kind serverKind) (splitFragment, error) {
 		total:      total,
 		index:      index,
 		compressed: id&compressedFlag != 0,
-		kind:       serverKindSource,
-		payload:    raw[12:],
+		kind:       kind,
+		payload:    raw[hdrLen:],
 	}, nil
 }
 
 // detectSplitKind infers GoldSrc (9-byte), legacy Source (10-byte), or Source (12-byte)
-// split framing when unambiguously identifiable (e.g. compressed flag or fragment 0
-// carrying the inner 0xFFFFFFFF header); otherwise it returns serverKindUnknown.
+// split framing when unambiguously identifiable (e.g. fragment 0 carrying the inner
+// 0xFFFFFFFF header or bzip2 "BZh" magic); otherwise it returns serverKindUnknown.
 func detectSplitKind(raw []byte, id uint32) serverKind {
+	if id&compressedFlag != 0 {
+		if len(raw) < 10 {
+			return serverKindSource
+		}
+		if raw[8] == 0 || raw[9] >= raw[8] {
+			return serverKindSource
+		}
+		if raw[9] == 0 {
+			// Compressed fragment 0 carries uint32 size + uint32 crc32 + "BZh" immediately
+			// after the 10-byte (legacy) or 12-byte (standard) split header.
+			if len(raw) >= 21 && bytes.Equal(raw[18:21], []byte("BZh")) {
+				return serverKindSourceLegacy
+			}
+			return serverKindSource
+		}
+		return serverKindUnknown
+	}
 	switch {
-	case id&compressedFlag != 0:
-		return serverKindSource
 	case len(raw) < 10:
 		return serverKindGoldSrc
 	// Packet 0 carries the inner 0xFFFFFFFF header immediately after the split header.
