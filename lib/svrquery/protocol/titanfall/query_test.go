@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"embed"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -11,15 +12,18 @@ import (
 
 	"github.com/multiplay/go-svrquery/lib/svrquery/clienttest"
 	"github.com/multiplay/go-svrquery/lib/svrquery/common"
+	"github.com/multiplay/go-svrquery/lib/svrquery/protocol"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	testDir           = "testdata"
 	testKey           = "AABBCCddeeffgghhkkllmmNN"
 	testEncryptionKey = "Z2ZkZ3Nnbmpza2U0cnRyZQ=="
 )
+
+//go:embed testdata/*
+var testdataFS embed.FS
 
 var (
 	base = Info{
@@ -210,8 +214,8 @@ func TestQuery(t *testing.T) {
 				version: tc.version,
 			}
 
-			req := clienttest.LoadData(t, testDir, tc.request)
-			resp := clienttest.LoadData(t, testDir, tc.response)
+			req := clienttest.LoadData(t, testdataFS, tc.request)
+			resp := clienttest.LoadData(t, testdataFS, tc.response)
 
 			if tc.expEncypted {
 				req[5] = tc.version
@@ -245,6 +249,13 @@ func TestQuery(t *testing.T) {
 			require.NoError(t, err)
 			require.IsType(t, &Info{}, i)
 			require.Equal(t, &tc.expected, i)
+
+			bots, ok := i.(protocol.BotCounter)
+			require.True(t, ok)
+			require.Equal(t, int64(tc.expected.BasicInfo.NumBotClients), bots.NumBotClients())
+
+			_, ok = i.(protocol.ServerNamer)
+			require.False(t, ok)
 			mc.AssertExpectations(t)
 		})
 	}

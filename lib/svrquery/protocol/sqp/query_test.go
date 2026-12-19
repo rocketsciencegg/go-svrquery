@@ -2,6 +2,7 @@ package sqp
 
 import (
 	"bytes"
+	"embed"
 	"encoding/binary"
 	"io"
 	"os"
@@ -13,9 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const (
-	testDir = "testdata"
-)
+//go:embed testdata/*
+var testdataFS embed.FS
 
 func performanceChunk(t *testing.T, flags byte, bits uint32, gauges []float32, extra []byte) []byte {
 	t.Helper()
@@ -41,7 +41,7 @@ func TestQueryer_Query(t *testing.T) {
 		m.On("Read", mock.Anything).Return([]byte{0, 0, 0, 0, 1}, nil).Once()
 		request := []byte{1, 0, 0, 0, 1, 0, byte(version), chunks}
 		m.On("Write", request).Return(len(request), nil).Once()
-		info := clienttest.LoadData(t, testDir, "info_single_response")[11:]
+		info := clienttest.LoadData(t, testdataFS, "info_single_response")[11:]
 		payload := append([]byte{}, info...)
 
 		if responseVersion == 2 {
@@ -158,7 +158,7 @@ func TestQueryer_ReadQuery(t *testing.T) {
 	}
 
 	t.Run("zero-version-metrics", func(t *testing.T) {
-		response := clienttest.LoadData(t, testDir, "metrics_response")
+		response := clienttest.LoadData(t, testdataFS, "metrics_response")
 		binary.BigEndian.PutUint32(response[1:5], 0)
 		binary.BigEndian.PutUint16(response[5:7], VersionUnknown)
 		q := setup(t, response)
@@ -320,12 +320,12 @@ func TestQuery(t *testing.T) {
 	}
 
 	buf := &bytes.Buffer{}
-	chalReq := clienttest.LoadData(t, testDir, "challenge_success_request")
+	chalReq := clienttest.LoadData(t, testdataFS, "challenge_success_request")
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cid := uint32(i + 1)
-			req := clienttest.LoadData(t, testDir, tc.name+"_request")
+			req := clienttest.LoadData(t, testdataFS, tc.name+"_request")
 
 			m, c := newClient(tc.chunks)
 			// Challenge
@@ -339,7 +339,7 @@ func TestQuery(t *testing.T) {
 			testSetChallenge(req, chalResp)
 			m.On("Write", req).Return(len(req), nil).Once()
 
-			resp := clienttest.LoadData(t, testDir, tc.name+"_response")
+			resp := clienttest.LoadData(t, testdataFS, tc.name+"_response")
 			testSetChallenge(resp, chalResp)
 			m.On("Read", mock.AnythingOfType("[]uint8")).Return(resp, nil).Once()
 
@@ -369,6 +369,47 @@ func testQueryInfoSinglePacket(t *testing.T, challengeID uint32, c *queryer) {
 	require.Equal(t, "1", qr.ServerInfo.BuildID)
 	require.Equal(t, "map", qr.ServerInfo.Map)
 	require.Equal(t, uint16(1025), qr.ServerInfo.Port)
+
+	namer, ok := r.(protocol.ServerNamer)
+	require.True(t, ok)
+	require.Equal(t, "my server", namer.ServerName())
+
+	_, ok = r.(protocol.BotCounter)
+	require.False(t, ok)
+}
+
+func TestResponseCapabilities(t *testing.T) {
+	t.Run("with_server_info", func(t *testing.T) {
+		var resp protocol.Responser = &QueryResponse{
+			ServerInfo: &ServerInfoChunk{
+				ServerName: "my server",
+				Map:        "map",
+			},
+		}
+
+		mapper, ok := resp.(protocol.Mapper)
+		require.True(t, ok)
+		require.Equal(t, "map", mapper.Map())
+
+		namer, ok := resp.(protocol.ServerNamer)
+		require.True(t, ok)
+		require.Equal(t, "my server", namer.ServerName())
+
+		_, ok = resp.(protocol.BotCounter)
+		require.False(t, ok)
+	})
+
+	t.Run("without_server_info", func(t *testing.T) {
+		var resp protocol.Responser = &QueryResponse{}
+
+		mapper, ok := resp.(protocol.Mapper)
+		require.True(t, ok)
+		require.Empty(t, mapper.Map())
+
+		namer, ok := resp.(protocol.ServerNamer)
+		require.True(t, ok)
+		require.Empty(t, namer.ServerName())
+	})
 }
 
 func testQueryServerInfoSinglePacketMalformed(t *testing.T, challengeID uint32, c *queryer) {

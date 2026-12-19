@@ -20,6 +20,21 @@ type Mapper interface {
 	Map() string
 }
 
+// ServerNamer represents something which can return the server name.
+type ServerNamer interface {
+	ServerName() string
+}
+
+// BotCounter represents something which can return the number of bot clients.
+type BotCounter interface {
+	NumBotClients() int64
+}
+
+// FrameRater represents something which can return a server frame rate.
+type FrameRater interface {
+	FrameRate() (float32, bool)
+}
+
 // Client is an interface which is implemented by types which can act a query transport.
 type Client interface {
 	io.ReadWriteCloser

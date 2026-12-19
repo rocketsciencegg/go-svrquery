@@ -140,10 +140,25 @@ func requireSQPQuerySuccess(t *testing.T, c *Client, requests <-chan []byte, chu
 func TestNewClient(t *testing.T) {
 	addr := "localhost:8000"
 
+	t.Run("a2s", func(t *testing.T) {
+		c, err := NewClient("a2s", addr, WithKey("test"), WithTimeout(time.Second))
+		require.NoError(t, err)
+		require.NotNil(t, c)
+		require.NoError(t, c.Close())
+	})
+
+	t.Run("a2s-velan", func(t *testing.T) {
+		c, err := NewClient("a2s-velan", addr, WithKey("test"), WithTimeout(time.Second))
+		require.NoError(t, err)
+		require.NotNil(t, c)
+		require.NoError(t, c.Close())
+	})
+
 	t.Run("tf2e", func(t *testing.T) {
 		c, err := NewClient("tf2e", addr, WithKey("test"), WithTimeout(time.Second))
 		require.NoError(t, err)
 		require.NotNil(t, c)
+		require.NoError(t, c.Close())
 	})
 
 	t.Run("invalid-protocol", func(t *testing.T) {
@@ -166,7 +181,9 @@ func TestQuery(t *testing.T) {
 
 	c, err := NewClient(proto, addr)
 	require.NoError(t, err)
-	for i := 0; i < 5; i++ {
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	for range 5 {
 		r, err := c.Query()
 		require.NoError(t, err)
 		fmt.Printf("%#v\n", r)
