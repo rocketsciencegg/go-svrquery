@@ -30,7 +30,7 @@ var (
 )
 
 // variantForAppID returns the automatic variant for known Steam AppIDs, or nil if none applies.
-func variantForAppID(appID uint16) *variant {
+func variantForAppID(appID uint32) *variant {
 	switch appID {
 	case theShipAppID:
 		return &theShipVariant

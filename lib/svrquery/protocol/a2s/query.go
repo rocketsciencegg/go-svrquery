@@ -19,7 +19,7 @@ type Queryer struct {
 	bufSize   int
 	buf       []byte
 	kind      serverKind
-	appID     uint16
+	appID     uint32
 	variant   *variant
 	challenge [4]byte
 	hasChal   bool
@@ -93,20 +93,22 @@ func (q *Queryer) QueryInfo() (*Info, error) {
 			// Modern Steam GoldSrc servers (CS 1.6, HL1, TFC, etc.) reply with 0x49
 			// Source info format but still use 9-byte GoldSrc split headers. Use a
 			// deliberate heuristic inspired by qstat's < 200 threshold
-			// (https://github.com/Unity-Technologies/qstat/blob/master/a2s.c), decoding
-			// the full uint16 AppID and excluding 0 (used by >16-bit AppIDs). Older
-			// Source servers (AppIDs 215, 17550, 17700, and 240 protocol 7) omit the
-			// 2-byte split size field and use 10-byte Source split headers
+			// (https://github.com/Unity-Technologies/qstat/blob/master/a2s.c), using the
+			// 24-bit EDF GameID AppID when available so truncated 16-bit AppIDs do not
+			// misclassify Source servers. Older Source servers (AppIDs 215, 17550,
+			// 17700, and 240 protocol 7) omit the 2-byte split size field and use
+			// 10-byte Source split headers
 			// (https://developer.valvesoftware.com/wiki/Server_queries#Multi-packet_Response_Format).
+			appID := effectiveAppID(info)
 			switch {
-			case info.Is(ResponseTypeGoldSrc) || (info.AppID > 0 && info.AppID < goldSrcMaxAppID):
+			case info.Is(ResponseTypeGoldSrc) || (appID > 0 && appID < goldSrcMaxAppID):
 				q.kind = serverKindGoldSrc
-			case isLegacySourceSplit(info):
+			case isLegacySourceSplit(appID, info.Protocol):
 				q.kind = serverKindSourceLegacy
 			default:
 				q.kind = serverKindSource
 			}
-			q.appID = info.AppID
+			q.appID = appID
 			if info.Address == "" {
 				info.Address = q.c.Address()
 			}
@@ -207,15 +209,27 @@ func (q *Queryer) queryWithChallenge(reqType, expectedResp byte) ([]byte, error)
 	return nil, errTooManyChallenges
 }
 
-// isLegacySourceSplit reports whether info identifies an older Source Engine server
-// whose split packets omit the 2-byte split size field (10-byte header):
+// effectiveAppID returns the 24-bit AppID from EDF GameID when present, falling back
+// to the 16-bit AppID field:
+// https://developer.valvesoftware.com/wiki/Server_queries#A2S_INFO
+func effectiveAppID(info *Info) uint32 {
+	if info.HasEDF(EDFGameID) {
+		if id := uint32(info.GameID & 0xFFFFFF); id != 0 {
+			return id
+		}
+	}
+	return uint32(info.AppID)
+}
+
+// isLegacySourceSplit reports whether appID and protocol identify an older Source Engine
+// server whose split packets omit the 2-byte split size field (10-byte header):
 // https://developer.valvesoftware.com/wiki/Server_queries#Multi-packet_Response_Format
-func isLegacySourceSplit(info *Info) bool {
-	switch info.AppID {
+func isLegacySourceSplit(appID uint32, protocol byte) bool {
+	switch appID {
 	case 215, 17550, 17700:
 		return true
 	case 240:
-		return info.Protocol == 7
+		return protocol == 7
 	default:
 		return false
 	}
@@ -513,8 +527,23 @@ func (q *Queryer) parseSourceInfo(r *packetReader) (*Info, error) {
 
 	info.VAC = vac != 0
 
-	auto := variantForAppID(info.AppID)
+	auto := variantForAppID(uint32(info.AppID))
 	if auto != nil && auto.parseInfoExt != nil {
+		// A 16-bit AppID can be the truncated low 16 bits of a wider EDF GameID
+		// (e.g. GameID 67936 & 0xFFFF == 2400). Speculatively parse the standard
+		// tail on a copy and prefer it when a valid EDF GameID identifies a
+		// different title.
+		probeR := *r
+		probeInfo := *info
+		if err := parseSourceTail(&probeR, &probeInfo); err == nil &&
+			probeR.remaining() == 0 &&
+			probeInfo.HasEDF(EDFGameID) {
+			if wideID := effectiveAppID(&probeInfo); wideID != uint32(info.AppID) && uint16(wideID) == info.AppID {
+				*r = probeR
+				*info = probeInfo
+				return info, nil
+			}
+		}
 		if err := auto.parseInfoExt(r, info); err != nil {
 			return nil, err
 		}
@@ -525,18 +554,28 @@ func (q *Queryer) parseSourceInfo(r *packetReader) (*Info, error) {
 		}
 	}
 
+	if err := parseSourceTail(r, info); err != nil {
+		return nil, err
+	}
+
+	return info, nil
+}
+
+// parseSourceTail reads the Version string and optional EDF fields of a Source A2S_INFO response.
+func parseSourceTail(r *packetReader, info *Info) error {
+	var err error
 	if info.Version, err = r.readString(); err != nil {
-		return nil, fmt.Errorf("read version: %w", err)
+		return fmt.Errorf("read version: %w", err)
 	}
 
 	// Extra Data Flag (EDF) is optional.
 	if r.remaining() >= 1 {
 		if err := parseEDF(r, info); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
-	return info, nil
+	return nil
 }
 
 // parseEDF parses optional Extra Data Flag (EDF) fields into info.

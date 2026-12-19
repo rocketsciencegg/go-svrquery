@@ -273,36 +273,35 @@ func parseSplitFragment(raw []byte, kind serverKind) (splitFragment, error) {
 // split framing when unambiguously identifiable (e.g. fragment 0 carrying the inner
 // 0xFFFFFFFF header or bzip2 "BZh" magic); otherwise it returns serverKindUnknown.
 func detectSplitKind(raw []byte, id uint32) serverKind {
-	if id&compressedFlag != 0 {
-		if len(raw) < 10 {
-			return serverKindSource
-		}
-		if raw[8] == 0 || raw[9] >= raw[8] {
-			return serverKindSource
-		}
-		if raw[9] == 0 {
-			// Compressed fragment 0 carries uint32 size + uint32 crc32 + "BZh" immediately
-			// after the 10-byte (legacy) or 12-byte (standard) split header.
-			if len(raw) >= 21 && bytes.Equal(raw[18:21], []byte("BZh")) {
-				return serverKindSourceLegacy
-			}
-			return serverKindSource
-		}
-		return serverKindUnknown
-	}
 	switch {
 	case len(raw) < 10:
 		return serverKindGoldSrc
-	// Packet 0 carries the inner 0xFFFFFFFF header immediately after the split header.
+	// Check unambiguous fragment-0 signatures first: GoldSrc uses all 32 bits of the
+	// packet ID (no compression flag), so its fragment 0 must be matched before testing
+	// compressedFlag.
+	case len(raw) >= 13 && (raw[8]>>4) == 0 && (raw[8]&0x0F) >= 2 && binary.LittleEndian.Uint32(raw[9:13]) == headerSingleUint32:
+		return serverKindGoldSrc
 	case len(raw) >= 16 && raw[9] == 0 && binary.LittleEndian.Uint32(raw[12:16]) == headerSingleUint32:
 		return serverKindSource
 	case len(raw) >= 14 && raw[9] == 0 && binary.LittleEndian.Uint32(raw[10:14]) == headerSingleUint32:
 		return serverKindSourceLegacy
-	case len(raw) >= 13 && (raw[8]>>4) == 0 && (raw[8]&0x0F) >= 2 && binary.LittleEndian.Uint32(raw[9:13]) == headerSingleUint32:
-		return serverKindGoldSrc
-	default:
-		return serverKindUnknown
 	}
+
+	if id&compressedFlag != 0 && raw[9] == 0 && raw[8] > 0 {
+		// Compressed Source fragment 0 carries uint32 size + uint32 crc32 + "BZh"
+		// immediately after the 10-byte (legacy) or 12-byte (standard) split header.
+		if len(raw) >= 21 && bytes.Equal(raw[18:21], []byte("BZh")) {
+			return serverKindSourceLegacy
+		}
+		if len(raw) >= 23 && bytes.Equal(raw[20:23], []byte("BZh")) {
+			return serverKindSource
+		}
+		if raw[8] == 1 {
+			return serverKindSource
+		}
+	}
+
+	return serverKindUnknown
 }
 
 // decompressSplitPayload decompresses a bzip2-compressed Source split payload and validates its size and CRC32.

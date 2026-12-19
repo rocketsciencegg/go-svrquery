@@ -364,7 +364,7 @@ func TestRecordedWireFixtures(t *testing.T) {
 		info, err := q.QueryInfo()
 		require.NoError(t, err)
 		require.Equal(t, serverKindSource, q.kind)
-		require.Equal(t, uint16(theShipAppID), q.appID)
+		require.Equal(t, uint32(theShipAppID), q.appID)
 		require.Equal(t, &Info{
 			ResponseType: ResponseTypeSource,
 			Address:      "91.77.165.193:27015",
@@ -654,6 +654,84 @@ func TestSourceSplitHeaderLayouts(t *testing.T) {
 		info, err := q.QueryInfo()
 		require.NoError(t, err)
 		require.Equal(t, expectedCompressed, info)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("truncated_appid_with_edf_gameid_uses_source_framing", func(t *testing.T) {
+		// GameID 393380 (Squad) has low 16 bits == 164 (< 200); EDF GameID must take
+		// precedence over truncated AppID so Source 12-byte split framing is selected.
+		infoResp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, buildSourceInfoPayload(&Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     17,
+			Name:         "Squad Server",
+			MapName:      "Yehorivka",
+			Folder:       "squad",
+			Game:         "Squad",
+			AppID:        164, // 393380 & 0xFFFF
+			Players:      80,
+			MaxPlayers:   100,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			Version:      "1.0",
+			EDF:          EDFGameID,
+			GameID:       393380,
+		})...)
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("127.0.0.1:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource12(404, 0, 2, full[:mid]), nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeSource12(404, 1, 2, full[mid:]), nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, uint16(164), info.AppID)
+		require.Equal(t, uint64(393380), info.GameID)
+		require.Equal(t, serverKindSource, q.kind)
+		require.Equal(t, uint32(393380), q.appID)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Equal(t, expectedRules, rules)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("goldsrc_high_bit_id_in_order_without_info", func(t *testing.T) {
+		frag0 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_0")
+		frag1 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_1")
+		frag0[7] |= 0x80 // set MSB of little-endian uint32 packet ID
+		frag1[7] |= 0x80
+
+		mc := &clienttest.MockClient{}
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag0, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag1, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 50)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("goldsrc_high_bit_id_reverse_order_without_info", func(t *testing.T) {
+		frag0 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_0")
+		frag1 := clienttest.LoadData(t, testdataFS, "goldsrc_steam_rules_1")
+		frag0[7] |= 0x80
+		frag1[7] |= 0x80
+
+		mc := &clienttest.MockClient{}
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag1, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag0, nil).Once()
+
+		q := newQueryer(nil)(mc).(*Queryer)
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 50)
 		mc.AssertExpectations(t)
 	})
 }

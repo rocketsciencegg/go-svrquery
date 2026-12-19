@@ -261,6 +261,57 @@ func TestParseSourceInfo(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expected, info)
 	})
+
+	t.Run("the_ship_mode_zero_one_witness_not_misclassified_as_edf_gameid", func(t *testing.T) {
+		// With Mode=0 and Witnesses=1 (0x01 == EDFGameID), a naive standard-tail probe
+		// would misread Mode=0 as "" and Witnesses=1 as EDFGameID.
+		expected := &Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     7,
+			Name:         "+1: The Ship",
+			MapName:      "andrea_doria",
+			Folder:       "ship",
+			Game:         "The Ship",
+			AppID:        2400,
+			Players:      0,
+			MaxPlayers:   16,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentWindows,
+			ShipInfo:     &ShipInfo{Mode: 0, Witnesses: 1, Duration: 1},
+			Version:      "1.0.0.16",
+		}
+
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
+		require.NoError(t, err)
+		require.Equal(t, expected, info)
+	})
+
+	t.Run("the_ship_appid_collision_disambiguated_by_edf_gameid", func(t *testing.T) {
+		// GameID 67936 has low 16 bits == 2400 (The Ship); EDF GameID disambiguates
+		// it as a standard Source server so Version "1.0.0" is not consumed as ShipInfo.
+		expected := &Info{
+			ResponseType: ResponseTypeSource,
+			Protocol:     17,
+			Name:         "Non-Ship Server",
+			MapName:      "arena",
+			Folder:       "game",
+			Game:         "Other Game",
+			AppID:        2400, // 67936 & 0xFFFF
+			Players:      12,
+			MaxPlayers:   32,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			VAC:          true,
+			Version:      "1.0.0",
+			EDF:          EDFGameID,
+			GameID:       67936,
+		}
+
+		info, err := q.parseInfo(buildSourceInfoPayload(expected))
+		require.NoError(t, err)
+		require.Equal(t, expected, info)
+		require.Nil(t, info.ShipInfo)
+	})
 }
 
 func TestParseGoldSrcInfo(t *testing.T) {
