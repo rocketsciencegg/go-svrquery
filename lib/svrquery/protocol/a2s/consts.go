@@ -24,6 +24,7 @@ const (
 	compressedFlag uint32 = 0x80000000
 
 	maxChallengeRetries = 4
+	maxStaleInfoPackets = 4
 	maxSplitPackets     = 128
 	maxSplitPacketIDs   = 8
 	maxDecompressedSize = 1 << 20 // 1 MiB

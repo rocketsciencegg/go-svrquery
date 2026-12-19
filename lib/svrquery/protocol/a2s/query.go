@@ -130,12 +130,24 @@ func (q *Queryer) queryWithChallenge(reqType, expectedResp byte) ([]byte, error)
 			return nil, fmt.Errorf("a2s write 0x%02x: %w", reqType, err)
 		}
 
-		payload, err := q.readPacket()
-		if err != nil {
-			return nil, fmt.Errorf("a2s read 0x%02x: %w", reqType, err)
-		}
-		if len(payload) < 1 {
-			return nil, fmt.Errorf("a2s empty payload: %w", errPacketTooShort)
+		// Dual-protocol GoldSrc servers (e.g. dproto/Reunion) reply to a single A2S_INFO
+		// with both 0x6D and 0x49 packets; drain any trailing info packet left in the
+		// receive buffer without resending req.
+		var payload []byte
+		for stale := range maxStaleInfoPackets + 1 {
+			var err error
+			payload, err = q.readPacket()
+			if err != nil {
+				return nil, fmt.Errorf("a2s read 0x%02x: %w", reqType, err)
+			}
+			if len(payload) < 1 {
+				return nil, fmt.Errorf("a2s empty payload: %w", errPacketTooShort)
+			}
+			if (payload[0] == byte(ResponseTypeSource) || payload[0] == byte(ResponseTypeGoldSrc)) &&
+				stale < maxStaleInfoPackets {
+				continue
+			}
+			break
 		}
 
 		switch payload[0] {

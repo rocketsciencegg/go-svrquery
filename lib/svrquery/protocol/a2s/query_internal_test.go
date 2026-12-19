@@ -2,7 +2,7 @@ package a2s
 
 import (
 	"encoding/binary"
-	"math"
+	"fmt"
 	"os"
 	"testing"
 
@@ -45,103 +45,6 @@ func TestQueryErrors(t *testing.T) {
 	})
 }
 
-func TestQueryPlayersAndRulesWithChallenge(t *testing.T) {
-	challenge := []byte{0xDE, 0xAD, 0xBE, 0xEF}
-	chalResp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF, responseChallenge}, challenge...)
-
-	playerResp := []byte{0xFF, 0xFF, 0xFF, 0xFF, responsePlayer, 1, 0}
-	playerResp = appendCString(playerResp, "PlayerOne")
-	playerResp = binary.LittleEndian.AppendUint32(playerResp, uint32(15))
-	playerResp = binary.LittleEndian.AppendUint32(playerResp, math.Float32bits(60.0))
-
-	rulesResp := []byte{0xFF, 0xFF, 0xFF, 0xFF, responseRules}
-	rulesResp = binary.LittleEndian.AppendUint16(rulesResp, 1)
-	rulesResp = appendCString(rulesResp, "sv_cheats")
-	rulesResp = appendCString(rulesResp, "0")
-
-	mc := &clienttest.MockClient{}
-	// QueryPlayers sends invalid challenge (-1), receives challenge, resends with challenge.
-	mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestPlayer, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
-	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
-	mc.On("Write", append([]byte{0xFF, 0xFF, 0xFF, 0xFF, requestPlayer}, challenge...)).Return(9, nil).Once()
-	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(playerResp, nil).Once()
-
-	// QueryRules reuses the cached challenge directly.
-	mc.On("Write", append([]byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules}, challenge...)).Return(9, nil).Once()
-	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(rulesResp, nil).Once()
-
-	q := newQueryer(mc).(*Queryer)
-
-	players, err := q.QueryPlayers()
-	require.NoError(t, err)
-	require.Equal(t, []Player{{Index: 0, Name: "PlayerOne", Score: 15, Duration: 60.0}}, players)
-
-	rules, err := q.QueryRules()
-	require.NoError(t, err)
-	require.Equal(t, []Rule{{Name: "sv_cheats", Value: "0"}}, rules)
-
-	mc.AssertExpectations(t)
-}
-
-func TestModernGoldSrcAppIDUsesGoldSrcSplitFraming(t *testing.T) {
-	// Modern Steam GoldSrc servers (e.g. CS 1.6, AppID 10) answer A2S_INFO with
-	// Source 0x49 format, then send subsequent split A2S_RULES using 9-byte GoldSrc headers.
-	cs16Info := &Info{
-		ResponseType: ResponseTypeSource,
-		Protocol:     48,
-		Name:         "CS 1.6 Steam",
-		MapName:      "de_dust2",
-		Folder:       "cstrike",
-		Game:         "Counter-Strike",
-		AppID:        10,
-		Players:      16,
-		MaxPlayers:   32,
-		ServerType:   serverTypeDedicated,
-		Environment:  environmentLinux,
-		VAC:          true,
-		Version:      "1.1.2.7/Stdio",
-	}
-	infoResp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, buildSourceInfoPayload(cs16Info)...)
-
-	rulesFull := []byte{0xFF, 0xFF, 0xFF, 0xFF, responseRules}
-	rulesFull = binary.LittleEndian.AppendUint16(rulesFull, 2)
-	rulesFull = appendCString(rulesFull, "mp_timelimit")
-	rulesFull = appendCString(rulesFull, "30")
-	rulesFull = appendCString(rulesFull, "sv_alltalk")
-	rulesFull = appendCString(rulesFull, "1")
-
-	mid := len(rulesFull) / 2
-	makeGoldSrcFrag := func(idx, total byte, data []byte) []byte {
-		var b []byte
-		b = binary.LittleEndian.AppendUint32(b, headerSplitUint32)
-		b = binary.LittleEndian.AppendUint32(b, 99)
-		b = append(b, (idx<<4)|(total&0x0F))
-		return append(b, data...)
-	}
-
-	mc := &clienttest.MockClient{}
-	mc.On("Address").Return("127.0.0.1:27015")
-	mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
-	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
-	mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
-	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeGoldSrcFrag(0, 2, rulesFull[:mid]), nil).Once()
-	mc.On("Read", mock.AnythingOfType("[]uint8")).Return(makeGoldSrcFrag(1, 2, rulesFull[mid:]), nil).Once()
-
-	q := newQueryer(mc).(*Queryer)
-	info, err := q.QueryInfo()
-	require.NoError(t, err)
-	require.Equal(t, serverKindGoldSrc, q.kind)
-	require.Equal(t, uint16(10), info.AppID)
-
-	rules, err := q.QueryRules()
-	require.NoError(t, err)
-	require.Equal(t, []Rule{
-		{Name: "mp_timelimit", Value: "30"},
-		{Name: "sv_alltalk", Value: "1"},
-	}, rules)
-	mc.AssertExpectations(t)
-}
-
 func TestSplitPacketFailurePreservesCause(t *testing.T) {
 	// A single-fragment compressed split response with a truncated compressed header
 	// fails decompression; the following read times out. Both errors must be reported.
@@ -181,4 +84,157 @@ func TestDecompressSplitPayloadErrors(t *testing.T) {
 	badStream = append(badStream, "not-bzip2-data"...)
 	_, err = decompressSplitPayload(badStream)
 	require.ErrorIs(t, err, errDecompression)
+}
+
+func TestRecordedWireFixtures(t *testing.T) {
+	const testDir = "testdata"
+
+	t.Run("source_tf2_info_players_and_split_rules", func(t *testing.T) {
+		chalResp := clienttest.LoadData(t, testDir, "source_tf2_challenge")
+		infoResp := clienttest.LoadData(t, testDir, "source_tf2_info")
+		playersResp := clienttest.LoadData(t, testDir, "source_tf2_players")
+		chal := chalResp[5:9]
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("138.201.32.219:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
+		mc.On("Write", buildInfoRequest(chal)).Return(29, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+
+		mc.On("Write", buildChallengeRequest(requestPlayer, chal)).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(playersResp, nil).Once()
+
+		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
+		for i := range 5 {
+			frag := clienttest.LoadData(t, testDir, fmt.Sprintf("source_tf2_rules_%d", i))
+			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
+		}
+
+		q := newQueryer(mc).(*Queryer)
+
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, serverKindSource, q.kind)
+		require.Equal(t, &Info{
+			ResponseType: ResponseTypeSource,
+			Address:      "138.201.32.219:27015",
+			Protocol:     17,
+			Name:         "SourceOP | 2Fort 24/7 | Instant Respawn | EU",
+			MapName:      "ctf_2fort",
+			Folder:       "tf",
+			Game:         "Team Fortress",
+			AppID:        440,
+			Players:      21,
+			MaxPlayers:   32,
+			Bots:         21,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			VAC:          true,
+			Version:      "11345174",
+			EDF:          EDFPort | EDFSteamID | EDFKeywords | EDFGameID,
+			Port:         27015,
+			SteamID:      85568392936381775,
+			Keywords:     "100 Tick,24/7 2Fort,HLstatsX:CE,Instant Respawn,SourceOP,bots,ctf,increased_maxplayers,replays",
+			GameID:       440,
+		}, info)
+
+		players, err := q.QueryPlayers()
+		require.NoError(t, err)
+		require.Len(t, players, 21)
+		require.Equal(t, "Mika", players[0].Name)
+		require.Equal(t, "Pyro_Pete", players[len(players)-1].Name)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 200)
+		require.Equal(t, "coop", rules[0].Name)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("goldsrc_steam_info_and_split_rules", func(t *testing.T) {
+		infoResp := clienttest.LoadData(t, testDir, "goldsrc_steam_info")
+		chalResp := clienttest.LoadData(t, testDir, "goldsrc_steam_challenge")
+		chal := chalResp[5:9]
+
+		mc := &clienttest.MockClient{}
+		mc.On("Address").Return("139.162.177.77:27015")
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(infoResp, nil).Once()
+
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestRules, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(chalResp, nil).Once()
+		mc.On("Write", buildChallengeRequest(requestRules, chal)).Return(9, nil).Once()
+		for i := range 2 {
+			frag := clienttest.LoadData(t, testDir, fmt.Sprintf("goldsrc_steam_rules_%d", i))
+			mc.On("Read", mock.AnythingOfType("[]uint8")).Return(frag, nil).Once()
+		}
+
+		q := newQueryer(mc).(*Queryer)
+
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, serverKindGoldSrc, q.kind)
+		require.Equal(t, &Info{
+			ResponseType: ResponseTypeSource,
+			Address:      "139.162.177.77:27015",
+			Protocol:     48,
+			Name:         "ROMANIA.FULLBOOST.RO V.I.P FREE",
+			MapName:      "de_abaddon",
+			Folder:       "cstrike",
+			Game:         "Hosted by STRONG-HOST.DE",
+			AppID:        10,
+			Players:      25,
+			MaxPlayers:   32,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+			VAC:          true,
+			Version:      "1.1.2.7/Stdio",
+			EDF:          EDFPort,
+			Port:         27015,
+		}, info)
+
+		rules, err := q.QueryRules()
+		require.NoError(t, err)
+		require.Greater(t, len(rules), 50)
+		mc.AssertExpectations(t)
+	})
+
+	t.Run("goldsrc_legacy_dual_info_and_trailing_drain", func(t *testing.T) {
+		info6D := clienttest.LoadData(t, testDir, "goldsrc_legacy_info_6d")
+		info49 := clienttest.LoadData(t, testDir, "goldsrc_legacy_info_49")
+		playersResp := clienttest.LoadData(t, testDir, "source_tf2_players")
+
+		mc := &clienttest.MockClient{}
+		mc.On("Write", buildInfoRequest(nil)).Return(25, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(info6D, nil).Once()
+		mc.On("Write", []byte{0xFF, 0xFF, 0xFF, 0xFF, requestPlayer, 0xFF, 0xFF, 0xFF, 0xFF}).Return(9, nil).Once()
+		// Real trailing 0x49 packet left in the UDP buffer by dual-protocol dproto/Reunion servers.
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(info49, nil).Once()
+		mc.On("Read", mock.AnythingOfType("[]uint8")).Return(playersResp, nil).Once()
+
+		q := newQueryer(mc).(*Queryer)
+
+		info, err := q.QueryInfo()
+		require.NoError(t, err)
+		require.Equal(t, serverKindGoldSrc, q.kind)
+		require.Equal(t, &Info{
+			ResponseType: ResponseTypeGoldSrc,
+			Address:      "51.195.95.21:27015",
+			Protocol:     47,
+			Name:         "!#1 RS.G4A.RO RANK SYSTEM+SHOP+VIP !",
+			MapName:      "de_mirage",
+			Folder:       "cstrike",
+			Game:         "Counter-Strike",
+			Players:      20,
+			MaxPlayers:   32,
+			ServerType:   serverTypeDedicated,
+			Environment:  environmentLinux,
+		}, info)
+
+		players, err := q.QueryPlayers()
+		require.NoError(t, err)
+		require.Len(t, players, 21)
+		mc.AssertExpectations(t)
+	})
 }
